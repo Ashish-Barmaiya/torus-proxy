@@ -14,40 +14,134 @@ import (
 	"torus-proxy/internal/upstream"
 )
 
-func BuildRuntime(cfg *config.Config, logger *slog.Logger) (*Runtime, error) {
+// runtimeBuildDeps defines the operations required to construct
+// backends and activate their health workers.
+type runtimeBuildDeps struct {
+	newBackend func(
+		targetURL string,
+		observabilityEnabled bool,
+	) (*upstream.Backend, error)
+
+	startProber func(
+		ctx context.Context,
+		workers health.WorkerGroup,
+		checker health.Checker,
+		interval time.Duration,
+		timeout time.Duration,
+		onHealthy func(),
+		onUnhealthy func(),
+		logger *slog.Logger,
+	)
+}
+
+// BuildRuntime constructs a complete runtime generation.
+//
+// Resources allocated during construction are released if the
+// build fails. Health workers are activated only after the
+// complete routing graph has been constructed.
+func BuildRuntime(
+	cfg *config.Config,
+	logger *slog.Logger,
+) (*Runtime, error) {
+	return buildRuntime(
+		cfg,
+		logger,
+		runtimeBuildDeps{
+			newBackend:  upstream.NewBackend,
+			startProber: health.StartProber,
+		},
+	)
+}
+
+func buildRuntime(
+	cfg *config.Config,
+	logger *slog.Logger,
+	deps runtimeBuildDeps,
+) (*Runtime, error) {
 	start := time.Now()
+
+	// Load TLS configuration before allocating runtime resources.
+	tlsCfg, err := cfg.Tls.LoadTlsConfig()
+	if err != nil {
+		return nil, fmt.Errorf(
+			"load TLS config: %w",
+			err,
+		)
+	}
+
+	logger.Info(
+		"TLS config loaded",
+		"enabled",
+		tlsCfg != nil,
+	)
+
+	generation := nextGeneration.Add(1)
+	observabilityEnabled := cfg.Observability.EnabledValue()
 
 	router := routing.NewRouter()
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	healthClient := &http.Client{}
+	// Each runtime owns a dedicated health-check connection pool.
+	healthTransport := newHealthTransport()
 
-	tlsCfg, err := cfg.Tls.LoadTlsConfig()
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("load TLS config: %w", err)
+	healthClient := &http.Client{
+		Transport: healthTransport,
 	}
 
-	logger.Info("TLS config loaded", "enabled", tlsCfg != nil)
+	// Resources remain builder-owned until they are transferred
+	// to the completed runtime.
+	resources := []IdleConnectionCloser{
+		healthTransport,
+	}
 
-	generation := nextGeneration.Add(1)
+	var rt *Runtime
+	committed := false
 
-	rt := NewRuntime(generation, cfg.Server.Addr, router, tlsCfg, cfg.Observability.EnabledValue(), cancel)
+	// Roll back partially constructed resources on failure.
+	//
+	// Before ownership transfer, the builder performs cleanup.
+	// After ownership transfer, Runtime.Stop owns cleanup.
+	defer func() {
+		if committed {
+			return
+		}
 
-	services := make(map[string]*service.Service, len(cfg.Services))
+		if rt != nil {
+			rt.Stop()
+			return
+		}
 
-	// Build services and their backend pools.
+		cancel()
+
+		for _, resource := range resources {
+			resource.CloseIdleConnections()
+		}
+	}()
+
+	services := make(
+		map[string]*service.Service,
+		len(cfg.Services),
+	)
+
+	// Retain the constructed backends for health worker activation
+	// after the entire routing graph is complete.
+	var allBackends []*upstream.Backend
+
+	// Stage 1: Construct services and backend pools.
 	for _, serviceConfig := range cfg.Services {
-		backends := make([]*upstream.Backend, 0, len(serviceConfig.Upstreams))
+		backends := make(
+			[]*upstream.Backend,
+			0,
+			len(serviceConfig.Upstreams),
+		)
 
 		for _, upstreamURL := range serviceConfig.Upstreams {
-			backend, err := upstream.NewBackend(
+			backend, err := deps.newBackend(
 				upstreamURL,
-				cfg.Observability.EnabledValue(),
+				observabilityEnabled,
 			)
 			if err != nil {
-				cancel()
 				return nil, fmt.Errorf(
 					"create backend %q for service %q: %w",
 					upstreamURL,
@@ -56,44 +150,73 @@ func BuildRuntime(cfg *config.Config, logger *slog.Logger) (*Runtime, error) {
 				)
 			}
 
+			// Register ownership immediately after successful
+			// backend construction.
+			resources = append(resources, backend)
+
 			backends = append(backends, backend)
-
-			checker := &health.HTTPChecker{
-				URL:    backend.URL,
-				Client: healthClient,
-				Path:   cfg.HealthCheck.Path,
-			}
-
-			backendRef := backend
-
-			health.StartProber(
-				ctx,
-				rt,
-				checker,
-				cfg.HealthCheck.Interval(),
-				cfg.HealthCheck.Timeout(),
-				func() {
-					backendRef.SetHealthy(true)
-				},
-				func() {
-					backendRef.SetHealthy(false)
-				},
-				logger,
-			)
+			allBackends = append(allBackends, backend)
 		}
 
-		services[serviceConfig.Name] = service.NewService(backends)
+		services[serviceConfig.Name] = service.NewService(
+			backends,
+		)
 	}
 
+	// Complete the routing graph before activating workers.
 	for _, routeConfig := range cfg.Routes {
 		svc := services[routeConfig.Service]
 
-		router.AddRoute(routeConfig.Path, svc)
+		router.AddRoute(
+			routeConfig.Path,
+			svc,
+		)
+	}
+
+	// Transfer ownership of all constructed resources to
+	// the runtime. NewRuntime copies the resource registry.
+	rt = NewRuntime(
+		generation,
+		cfg.Server.Addr,
+		router,
+		tlsCfg,
+		observabilityEnabled,
+		cancel,
+		resources...,
+	)
+
+	// Stage 2: Activate health workers only after successful
+	// construction of the complete runtime graph.
+	for _, backend := range allBackends {
+		checker := &health.HTTPChecker{
+			URL:    backend.URL,
+			Client: healthClient,
+			Path:   cfg.HealthCheck.Path,
+		}
+
+		backendRef := backend
+
+		deps.startProber(
+			ctx,
+			rt,
+			checker,
+			cfg.HealthCheck.Interval(),
+			cfg.HealthCheck.Timeout(),
+			func() {
+				backendRef.SetHealthy(true)
+			},
+			func() {
+				backendRef.SetHealthy(false)
+			},
+			logger,
+		)
 	}
 
 	observability.ObserveRuntimeBuildDuration(
 		time.Since(start),
 	)
+
+	committed = true
 
 	return rt, nil
 }
