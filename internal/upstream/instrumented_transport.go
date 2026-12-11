@@ -47,3 +47,15 @@ func (t *instrumentedTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 	return resp, err
 }
+
+// CloseIdleConnections forwards idle connection cleanup to the
+// underlying transport when it supports that operation.
+//
+// It does not interrupt active requests.
+func (t *instrumentedTransport) CloseIdleConnections() {
+	if closer, ok := t.base.(interface {
+		CloseIdleConnections()
+	}); ok {
+		closer.CloseIdleConnections()
+	}
+}

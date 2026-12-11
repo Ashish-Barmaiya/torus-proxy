@@ -33,6 +33,23 @@ func (b *Backend) SetHealthy(val bool) {
 	}
 }
 
+// CloseIdleConnections releases idle connections held by the
+// backend's transport.
+//
+// Active requests are not interrupted. The runtime should call
+// this method after request processing has completed.
+func (b *Backend) CloseIdleConnections() {
+	if b == nil || b.Proxy == nil {
+		return
+	}
+
+	if closer, ok := b.Proxy.Transport.(interface {
+		CloseIdleConnections()
+	}); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
 // This creates new backend
 func NewBackend(targetUrl string, observabilityEnabled bool) (*Backend, error) {
 	u, err := url.Parse(targetUrl)
