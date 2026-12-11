@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,22 +21,41 @@ import (
 
 type serverState uint32
 
-var ErrServerNotRunning = errors.New("server is not running")
+var (
+	ErrServerNotRunning     = errors.New("server is not running")
+	ErrServerAlreadyStarted = errors.New("server has already been started")
+	ErrServerShuttingDown   = errors.New("server is shutting down")
+	ErrServerStopped        = errors.New("server has been stopped")
+	ErrNilRuntime           = errors.New("runtime must not be nil")
+	ErrRuntimeAlreadyActive = errors.New("runtime is already active")
+)
 
 const (
-	serverStarting serverState = iota
+	serverNew serverState = iota
+	serverStarting
 	serverRunning
 	serverShuttingDown
 	serverStopped
 )
 
 type Server struct {
-	runtime      atomic.Pointer[runtime.Runtime]
-	runtimeMu    sync.RWMutex
+	runtime   atomic.Pointer[runtime.Runtime]
+	runtimeMu sync.RWMutex
+
+	// Protected by runtimeMu. Once closed, request admission
+	// cannot be reopened.
+	admissionClosed bool
+
+	// Tracks retirement of previously published runtimes.
+	// Registration is synchronized with shutdown by runtimeMu.
+	retirementWG sync.WaitGroup
+
 	logger       *slog.Logger
 	srv          *http.Server
 	listener     net.Listener
-	started      chan string
+	startDone    chan struct{}
+	startAddr    string
+	startErr     error
 	shutdownDone chan struct{}
 	shutdownErr  error
 	ready        atomic.Bool
@@ -44,16 +64,49 @@ type Server struct {
 	forceCancel  context.CancelFunc
 }
 
+type serverStartDeps struct {
+	listen func(network, address string) (net.Listener, error)
+	serve  func(*http.Server, net.Listener) error
+
+	connState func(net.Conn, http.ConnState)
+}
+
+type acceptSignalListener struct {
+	net.Listener
+	accepted chan struct{}
+	once     sync.Once
+}
+
+func newAcceptSignalListener(ln net.Listener) *acceptSignalListener {
+	return &acceptSignalListener{
+		Listener: ln,
+		accepted: make(chan struct{}),
+	}
+}
+
+func (l *acceptSignalListener) Accept() (net.Conn, error) {
+	l.once.Do(func() {
+		close(l.accepted)
+	})
+
+	return l.Listener.Accept()
+}
+
+type serverShutdownDeps struct {
+	gracefulShutdown func(*http.Server, context.Context) error
+	close            func(*http.Server) error
+}
+
 // NewServer creates a proxy server for the given runtime.
 func NewServer(rt *runtime.Runtime, logger *slog.Logger) *Server {
 	s := &Server{
 		logger:       logger,
-		started:      make(chan string, 1),
+		startDone:    make(chan struct{}),
 		shutdownDone: make(chan struct{}),
 	}
 
 	s.runtime.Store(rt)
-	s.state.Store(uint32(serverStarting))
+	s.state.Store(uint32(serverNew))
 
 	return s
 }
@@ -66,15 +119,38 @@ func (s *Server) httpHandler(w http.ResponseWriter, r *http.Request) {
 	rec := middleware.NewStatusRecorder(w)
 	w = rec
 
-	// Acquire the runtime and register the request before releasing runtimeMu
-	// This prevents a concurrent reload from retiring the runtime between load
-	// and acquire
+	// Request admission, runtime selection, and request registration
+	// must occur within the same critical section.
 	s.runtimeMu.RLock()
+
+	if s.admissionClosed {
+		s.runtimeMu.RUnlock()
+
+		http.Error(
+			w,
+			"Service Unavailable",
+			http.StatusServiceUnavailable,
+		)
+		return
+	}
+
 	rt := s.runtime.Load()
+
+	if rt == nil {
+		s.runtimeMu.RUnlock()
+
+		http.Error(
+			w,
+			"Service Unavailable",
+			http.StatusServiceUnavailable,
+		)
+		return
+	}
 
 	rt.AcquireRequest()
 	s.runtimeMu.RUnlock()
-	defer rt.ReleaseRequest() // Release the runtime request reference when the request completes
+
+	defer rt.ReleaseRequest()
 
 	var done func()
 	if rt.ObservabilityEnabled {
@@ -87,17 +163,27 @@ func (s *Server) httpHandler(w http.ResponseWriter, r *http.Request) {
 	var span trace.Span
 
 	if rt.ObservabilityEnabled {
-		r, span = observability.StartHTTPServerSpan(r, rt.Generation)
+		r, span = observability.StartHTTPServerSpan(
+			r,
+			rt.Generation,
+		)
 
 		defer func() {
-			observability.FinishHTTPServerSpan(span, rec.Status())
+			observability.FinishHTTPServerSpan(
+				span,
+				rec.Status(),
+			)
 		}()
 	}
 
 	route, svc := rt.Router.Route(r.URL.Path)
 
 	if rt.ObservabilityEnabled {
-		observability.SetHTTPServerRoute(span, r.Method, route)
+		observability.SetHTTPServerRoute(
+			span,
+			r.Method,
+			route,
+		)
 	}
 
 	defer func() {
@@ -126,7 +212,11 @@ func (s *Server) httpHandler(w http.ResponseWriter, r *http.Request) {
 	backend := svc.NextBackend()
 
 	if backend == nil {
-		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable) // returns 503
+		http.Error(
+			w,
+			"Service Unavailable",
+			http.StatusServiceUnavailable,
+		)
 		return
 	}
 
@@ -142,18 +232,60 @@ func (s *Server) Handler() http.Handler {
 	return h
 }
 
-// WaitStarted blocks until the server has successfully bound its listener
-func (s *Server) WaitStarted() string {
-	return <-s.started
+// WaitStarted blocks until the startup attempt completes.
+// Multiple callers can safely wait for and observe the same result.
+func (s *Server) WaitStarted() (string, error) {
+	<-s.startDone
+
+	s.runtimeMu.RLock()
+	defer s.runtimeMu.RUnlock()
+
+	return s.startAddr, s.startErr
+}
+
+func (s *Server) Start(addr string) error {
+	return s.start(addr, serverStartDeps{
+		listen: net.Listen,
+		serve: func(srv *http.Server, ln net.Listener) error {
+			return srv.Serve(ln)
+		},
+	})
 }
 
 // Start initializes and serves the HTTP server for the current runtime.
 //
-// A successful start transitions the server to serverRunning. Listener or
-// unexpected Serve failures transition it to serverStopped and clean up the
-// associated runtime.
-func (s *Server) Start(addr string) error {
+// A successful start transitions the server to serverRunning only after
+// http.Server.Serve has registered its listener and entered Accept.
+//
+// Start blocks until Serve returns.
+func (s *Server) start(addr string, deps serverStartDeps) error {
+	s.runtimeMu.Lock()
+
+	switch serverState(s.state.Load()) {
+	case serverNew:
+		// This goroutine exclusively owns startup.
+		s.state.Store(uint32(serverStarting))
+
+	case serverStarting, serverRunning:
+		s.runtimeMu.Unlock()
+		return ErrServerAlreadyStarted
+
+	case serverShuttingDown:
+		s.runtimeMu.Unlock()
+		return ErrServerShuttingDown
+
+	case serverStopped:
+		s.runtimeMu.Unlock()
+		return ErrServerStopped
+
+	default:
+		s.runtimeMu.Unlock()
+		return ErrServerStopped
+	}
+
 	rt := s.runtime.Load()
+
+	s.runtimeMu.Unlock()
 
 	mux := http.NewServeMux()
 	mux.Handle("/", s.Handler())
@@ -162,7 +294,7 @@ func (s *Server) Start(addr string) error {
 		mux.Handle("/metrics", observability.Handler())
 	}
 
-	// Readiness endpoint - used by Kubernetes to check if the server is ready to receive traffic
+	// Readiness endpoint.
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		if s.ready.Load() {
 			w.WriteHeader(http.StatusOK)
@@ -173,12 +305,9 @@ func (s *Server) Start(addr string) error {
 		}
 	})
 
-	// Base ctx for every request
 	baseCtx, forceCancel := context.WithCancel(context.Background())
-	s.baseCtx = baseCtx
-	s.forceCancel = forceCancel
 
-	s.srv = &http.Server{
+	srv := &http.Server{
 		Addr:    addr,
 		Handler: mux,
 		BaseContext: func(l net.Listener) context.Context {
@@ -189,202 +318,382 @@ func (s *Server) Start(addr string) error {
 		IdleTimeout:  120 * time.Second,
 	}
 
-	// Create listener
-	ln, err := net.Listen("tcp", addr)
+	if deps.connState != nil {
+		srv.ConnState = deps.connState
+	}
+
+	ln, err := deps.listen("tcp", addr)
 	if err != nil {
-		s.ready.Store(false)
-		s.state.Store(uint32(serverStopped))
-
-		if s.forceCancel != nil {
-			s.forceCancel()
-		}
-
-		if rt != nil {
-			rt.Stop()
-		}
-		return err
-	}
-
-	s.listener = ln
-
-	s.started <- ln.Addr().String()
-
-	if rt.TLSConfig != nil {
-		ln = tls.NewListener(ln, rt.TLSConfig)
-	}
-
-	s.ready.Store(true)
-	s.state.Store(uint32(serverRunning))
-
-	s.logger.Info(
-		"runtime started",
-		"generation", rt.Generation,
-	)
-	s.logger.Info(
-		"Torus listening",
-		"addr", addr,
-		"tls", rt.TLSConfig != nil,
-	)
-
-	// Start serving
-	if err := s.srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		s.logger.Error("server stopped", "error", err)
+		forceCancel()
 
 		s.runtimeMu.Lock()
 
-		// If shutdown is already in progress, Shutdown() owns the
-		// lifecycle transition and runtime cleanup.
 		currentState := serverState(s.state.Load())
-		if currentState == serverRunning {
+		ownsCleanup := currentState == serverStarting
+
+		if ownsCleanup {
+			// Startup failed before another goroutine claimed shutdown.
+			// This goroutine now owns the cleanup.
 			s.ready.Store(false)
-			s.state.Store(uint32(serverStopped))
+			s.state.Store(uint32(serverShuttingDown))
+			rt = s.runtime.Load()
+		}
 
-			rt := s.runtime.Load()
+		s.completeStartLocked("", err)
 
-			s.runtimeMu.Unlock()
+		s.runtimeMu.Unlock()
 
-			if s.forceCancel != nil {
-				s.forceCancel()
-			}
-
-			if rt != nil {
-				rt.Stop()
-			}
-		} else {
-			s.runtimeMu.Unlock()
+		if ownsCleanup {
+			s.retireRuntimes(rt)
+			s.completeShutdown(nil)
 		}
 
 		return err
 	}
 
-	return nil
-}
+	// Signal when Serve reaches Accept.
+	//
+	// Put the signal wrapper underneath the TLS listener so that
+	// Serve still receives the TLS listener and BaseContext sees
+	// the same listener type it did before this change.
+	signalListener := newAcceptSignalListener(ln)
 
-// Shutdown drains the HTTP server and retires the active runtime.
-//
-// The first caller owns the shutdown; concurrent callers wait for the same
-// shutdown result. runtimeMu protects the lifecycle transition and runtime
-// snapshot, but is not held while blocking on request or worker completion.
-func (s *Server) Shutdown(timeout time.Duration) error {
+	var serveListener net.Listener = signalListener
+
+	if rt.TLSConfig != nil {
+		serveListener = tls.NewListener(signalListener, rt.TLSConfig)
+	}
+
+	// Publish all server resources together, but only if startup
+	// still owns the STARTING state.
 	s.runtimeMu.Lock()
 
+	currentState := serverState(s.state.Load())
+
+	if currentState != serverStarting {
+		s.runtimeMu.Unlock()
+
+		// Shutdown won the race while resources were being prepared.
+		// These resources were never published, so Start owns their
+		// cleanup. Shutdown is waiting for startDone before proceeding.
+		_ = ln.Close()
+		forceCancel()
+
+		startErr := ErrServerStopped
+		if currentState == serverShuttingDown {
+			startErr = ErrServerShuttingDown
+		}
+
+		s.completeStart("", startErr)
+
+		if currentState == serverShuttingDown {
+			return nil
+		}
+
+		return startErr
+	}
+
+	s.srv = srv
+	s.listener = ln
+	s.baseCtx = baseCtx
+	s.forceCancel = forceCancel
+
+	s.runtimeMu.Unlock()
+
+	// Serve runs in its own goroutine because Start must wait for
+	// either listener registration or an early Serve failure.
+	serveResult := make(chan error, 1)
+
+	go func() {
+		serveResult <- deps.serve(srv, serveListener)
+	}()
+
+	var serveErr error
+	serveReturned := false
+
+	select {
+	case <-signalListener.accepted:
+		// Serve has registered the listener and entered Accept.
+
+	case serveErr = <-serveResult:
+		serveReturned = true
+
+		// Both the Accept signal and Serve result can become ready
+		// close together. Check whether Accept was reached before
+		// deciding that startup failed.
+		select {
+		case <-signalListener.accepted:
+			// The listener was registered. Treat this as a post-start
+			// Serve failure.
+		default:
+			return s.handleServeError(serveErr, true)
+		}
+	}
+
+	// Publish the startup result atomically with the lifecycle
+	// transition. Shutdown cannot observe RUNNING before startDone
+	// has been closed.
+	s.runtimeMu.Lock()
+
+	started := false
+
 	switch serverState(s.state.Load()) {
+	case serverStarting:
+		s.ready.Store(true)
+		s.state.Store(uint32(serverRunning))
+
+		s.completeStartLocked(ln.Addr().String(), nil)
+		started = true
+
+	case serverShuttingDown:
+		// Shutdown claimed the lifecycle while Serve was starting.
+		// Do not revive the server.
+		s.ready.Store(false)
+		s.completeStartLocked("", ErrServerShuttingDown)
+
+	default:
+		s.ready.Store(false)
+		s.completeStartLocked("", ErrServerStopped)
+	}
+
+	s.runtimeMu.Unlock()
+
+	if started && s.logger != nil {
+		s.logger.Info(
+			"runtime started",
+			"generation", rt.Generation,
+		)
+
+		s.logger.Info(
+			"Torus listening",
+			"addr", addr,
+			"tls", rt.TLSConfig != nil,
+		)
+	}
+
+	// If Serve already returned, its result was consumed by the
+	// select above. Otherwise, wait for it now.
+	if !serveReturned {
+		serveErr = <-serveResult
+	}
+
+	return s.handleServeError(serveErr, false)
+}
+
+// Shutdown drains the HTTP server and retires all runtime generations.
+//
+// The first caller owns shutdown. Concurrent callers wait for the same
+// shutdown operation and receive its result.
+//
+// Shutdown first attempts a graceful HTTP drain using the supplied timeout.
+// If that fails, it cancels request contexts and attempts another bounded
+// drain. If the second attempt fails, it forcibly closes active connections.
+//
+// Request admission is permanently closed before runtime retirement.
+// Shutdown waits for the active runtime and all outstanding retirements
+// of previously published runtimes.
+//
+// The supplied timeout bounds the first graceful HTTP drain, not the
+// entire shutdown operation. Runtime retirement may take additional time.
+func (s *Server) Shutdown(timeout time.Duration) error {
+	deps := serverShutdownDeps{
+		gracefulShutdown: func(
+			srv *http.Server,
+			ctx context.Context,
+		) error {
+			return srv.Shutdown(ctx)
+		},
+		close: func(srv *http.Server) error {
+			return srv.Close()
+		},
+	}
+
+	return s.shutdown(timeout, deps)
+}
+
+// shutdown implements the shutdown lifecycle using the supplied dependencies.
+func (s *Server) shutdown(
+	timeout time.Duration,
+	deps serverShutdownDeps,
+) error {
+	s.runtimeMu.Lock()
+
+	currentState := serverState(s.state.Load())
+
+	switch currentState {
 	case serverStopped:
 		err := s.shutdownErr
 		s.runtimeMu.Unlock()
 		return err
 
 	case serverShuttingDown:
+		// Another goroutine already owns shutdown.
+		// Wait for its result.
 		done := s.shutdownDone
 		s.runtimeMu.Unlock()
 
-		// Another goroutine owns the shutdown. Wait for it to finish
-		// and return the same result
 		<-done
 
-		s.runtimeMu.Lock()
+		s.runtimeMu.RLock()
 		err := s.shutdownErr
-		s.runtimeMu.Unlock()
+		s.runtimeMu.RUnlock()
 
 		return err
 
-	case serverStarting, serverRunning:
-		// This goroutine becomes the owner of the shutdown
+	case serverNew, serverStarting, serverRunning:
+		startupNotAttempted := currentState == serverNew
+		startupInProgress := currentState == serverStarting
+
+		// This goroutine becomes the exclusive shutdown owner.
 		s.state.Store(uint32(serverShuttingDown))
 		s.ready.Store(false)
 
-		// Capture the runtime that was active when shutdown began
 		rt := s.runtime.Load()
+		startDone := s.startDone
 
 		s.runtimeMu.Unlock()
 
-		s.logger.Info("Shutting down server", "timeout", timeout)
-
-		complete := func(err error) error {
-			s.runtimeMu.Lock()
-
-			s.shutdownErr = err
-
-			// If the HTTP server itself failed to shut down, keep the
-			// lifecycle state as SHUTTING_DOWN rather than falsely
-			// reporting STOPPED
-			if err == nil {
-				s.state.Store(uint32(serverStopped))
-			}
-
-			close(s.shutdownDone)
-
-			s.runtimeMu.Unlock()
-
-			return err
+		if s.logger != nil {
+			s.logger.Info(
+				"Shutting down server",
+				"timeout", timeout,
+			)
 		}
 
-		if s.srv == nil {
-			if rt != nil {
-				rt.Stop()
-			}
-
-			return complete(nil)
+		// If Start was never called, publish a terminal startup result.
+		if startupNotAttempted {
+			s.completeStart("", ErrServerStopped)
 		}
 
+		// If startup is in progress, wait until it either publishes
+		// its resources or aborts.
+		if startupInProgress {
+			<-startDone
+		}
+
+		// Read the published server resources after startup settles.
+		s.runtimeMu.RLock()
+		srv := s.srv
+		forceCancel := s.forceCancel
+		s.runtimeMu.RUnlock()
+
+		// Startup may have been aborted before an HTTP server
+		// was published.
+		if srv == nil {
+			if forceCancel != nil {
+				forceCancel()
+			}
+
+			s.retireRuntimes(rt)
+
+			return s.completeShutdown(nil)
+		}
+
+		// First attempt: graceful HTTP server shutdown.
 		ctx, cancel := context.WithTimeout(
 			context.Background(),
 			timeout,
 		)
-		defer cancel()
 
-		err := s.srv.Shutdown(ctx)
+		err := deps.gracefulShutdown(srv, ctx)
+		cancel()
+
 		if err == nil {
-			if rt != nil {
-				rt.Stop()
+			s.retireRuntimes(rt)
+
+			if s.logger != nil {
+				s.logger.Info("graceful shutdown complete")
 			}
 
-			s.logger.Info("graceful shutdown complete")
-			return complete(nil)
+			return s.completeShutdown(nil)
 		}
 
-		s.logger.Warn(
-			"graceful shutdown deadline exceeded, forcing cancellation of pending requests",
-		)
-
-		if s.forceCancel != nil {
-			s.forceCancel()
+		if s.logger != nil {
+			s.logger.Warn(
+				"graceful shutdown deadline exceeded; cancelling pending requests",
+				"error", err,
+			)
 		}
 
+		// Graceful shutdown did not finish in time.
+		// Cancel request contexts to encourage active handlers
+		// and upstream requests to terminate.
+		if forceCancel != nil {
+			forceCancel()
+		}
+
+		// Second attempt: give cancelled requests another bounded
+		// opportunity to finish.
 		forcedCtx, forcedCancel := context.WithTimeout(
 			context.Background(),
 			5*time.Second,
 		)
-		defer forcedCancel()
 
-		if err2 := s.srv.Shutdown(forcedCtx); err2 != nil {
-			s.logger.Error("forced shutdown failed", "error", err2)
+		err2 := deps.gracefulShutdown(srv, forcedCtx)
+		forcedCancel()
 
-			// The shutdown operation has finished and all concurrent
-			// callers must receive the same failure
-			return complete(err2)
+		if err2 == nil {
+			s.retireRuntimes(rt)
+
+			if s.logger != nil {
+				s.logger.Info("forced graceful shutdown complete")
+			}
+
+			return s.completeShutdown(nil)
 		}
 
-		if rt != nil {
-			rt.Stop()
+		// The second graceful attempt also failed.
+		// Forcefully close active network connections.
+		if s.logger != nil {
+			s.logger.Warn(
+				"forced graceful shutdown failed; closing active connections",
+				"error", err2,
+			)
 		}
 
-		s.logger.Info("forced shutdown complete")
-		return complete(nil)
+		closeErr := deps.close(srv)
+
+		if closeErr != nil && s.logger != nil {
+			s.logger.Error(
+				"failed to force-close HTTP server connections",
+				"error", closeErr,
+			)
+		}
+
+		// Retire the runtime regardless of whether Close returned
+		// an error. Runtime.Stop waits for outstanding requests and
+		// workers, so it may take additional time.
+		s.retireRuntimes(rt)
+
+		// Preserve the graceful-shutdown failure. If force-closing
+		// connections also failed, report both errors.
+		finalErr := err2
+
+		if closeErr != nil {
+			finalErr = errors.Join(
+				err2,
+				fmt.Errorf("force-close HTTP server: %w", closeErr),
+			)
+		}
+
+		return s.completeShutdown(finalErr)
 
 	default:
 		s.runtimeMu.Unlock()
-		return nil
+		return ErrServerStopped
 	}
 }
 
 // Reload installs a new runtime and retires the previous runtime.
 //
-// Reload is only allowed while the server is running. The runtime swap is
-// synchronized with request acquisition and shutdown through runtimeMu.
+// Reload is only allowed while the server is running.
+//
+// The caller must supply a freshly constructed runtime that has never
+// previously been published or retired.
+//
+// Ownership of the new runtime transfers to the server on successful
+// publication. If Reload rejects the runtime, ownership remains unchanged.
 func (s *Server) Reload(newRuntime *runtime.Runtime) error {
-	// Swap the runtime pointer
-	// Lock prevents any new request to load and acquire old runtime while runtimes are being swapped
 	s.runtimeMu.Lock()
 
 	if serverState(s.state.Load()) != serverRunning {
@@ -392,25 +701,179 @@ func (s *Server) Reload(newRuntime *runtime.Runtime) error {
 		return ErrServerNotRunning
 	}
 
-	oldRuntime := s.runtime.Swap(newRuntime)
+	if newRuntime == nil {
+		s.runtimeMu.Unlock()
+		return ErrNilRuntime
+	}
 
-	s.runtimeMu.Unlock()
+	oldRuntime := s.runtime.Load()
 
+	if newRuntime == oldRuntime {
+		s.runtimeMu.Unlock()
+		return ErrRuntimeAlreadyActive
+	}
+
+	// Publish the new runtime while request acquisition is excluded.
+	s.runtime.Store(newRuntime)
+
+	// Register retirement before releasing runtimeMu.
+	// Shutdown cannot begin waiting before this registration.
+	s.retirementWG.Add(1)
+
+	// Publish generation metrics in the same order as runtime swaps.
 	observability.SetRuntimeGeneration(newRuntime.Generation)
 	observability.RecordRuntimeReload(true)
 
-	s.logger.Info(
-		"runtime reloaded",
-		"old_generation", oldRuntime.Generation,
-		"new_generation", newRuntime.Generation,
-	)
+	s.runtimeMu.Unlock()
+
+	defer s.retirementWG.Done()
+
+	if s.logger != nil {
+		s.logger.Info(
+			"runtime reloaded",
+			"old_generation", oldRuntime.Generation,
+			"new_generation", newRuntime.Generation,
+		)
+	}
 
 	oldRuntime.Stop()
 
-	s.logger.Info(
-		"runtime retired",
-		"generation", oldRuntime.Generation,
-	)
+	if s.logger != nil {
+		s.logger.Info(
+			"runtime retired",
+			"generation", oldRuntime.Generation,
+		)
+	}
 
 	return nil
+}
+
+// retireRuntimes permanently closes request admission, retires the
+// active runtime, and waits for all previously published runtimes
+// to finish retirement.
+//
+// Only the lifecycle shutdown owner may call this method.
+// The server must already be in serverShuttingDown.
+//
+// runtimeMu must not be held by the caller.
+func (s *Server) retireRuntimes(rt *runtime.Runtime) {
+	s.runtimeMu.Lock()
+	s.admissionClosed = true
+	s.runtimeMu.Unlock()
+
+	if rt != nil {
+		rt.Stop()
+	}
+
+	s.retirementWG.Wait()
+}
+
+// completeShutdown publishes the terminal shutdown result.
+//
+// runtimeMu must not be held by the caller.
+// Shutdown ownership guarantees this method is called exactly once.
+func (s *Server) completeShutdown(err error) error {
+	s.runtimeMu.Lock()
+	defer s.runtimeMu.Unlock()
+
+	s.shutdownErr = err
+	s.state.Store(uint32(serverStopped))
+
+	close(s.shutdownDone)
+
+	return err
+}
+
+// completeStartLocked publishes the result of startup.
+// runtimeMu must be held by the caller.
+func (s *Server) completeStartLocked(addr string, err error) {
+	select {
+	case <-s.startDone:
+		return
+	default:
+	}
+
+	s.startAddr = addr
+	s.startErr = err
+
+	close(s.startDone)
+}
+
+// completeStart publishes the result of startup.
+func (s *Server) completeStart(addr string, err error) {
+	s.runtimeMu.Lock()
+	defer s.runtimeMu.Unlock()
+
+	s.completeStartLocked(addr, err)
+}
+
+// handleServeError handles an early Serve failure or an unexpected
+// Serve termination after startup.
+//
+// startupPending indicates whether WaitStarted still needs a result.
+func (s *Server) handleServeError(serveErr error, startupPending bool) error {
+	if serveErr == nil {
+		serveErr = errors.New("http.Server.Serve returned unexpectedly")
+	}
+
+	s.runtimeMu.Lock()
+
+	currentState := serverState(s.state.Load())
+
+	ownsCleanup := currentState == serverStarting ||
+		currentState == serverRunning
+
+	var rt *runtime.Runtime
+	var srv *http.Server
+	var forceCancel context.CancelFunc
+
+	if ownsCleanup {
+		s.ready.Store(false)
+		s.state.Store(uint32(serverShuttingDown))
+
+		rt = s.runtime.Load()
+		srv = s.srv
+		forceCancel = s.forceCancel
+	}
+
+	if startupPending {
+		startErr := serveErr
+
+		// An intentional shutdown during startup is not a startup
+		// failure from the caller's perspective.
+		if currentState == serverShuttingDown &&
+			errors.Is(serveErr, http.ErrServerClosed) {
+			startErr = ErrServerShuttingDown
+		}
+
+		s.completeStartLocked("", startErr)
+	}
+
+	s.runtimeMu.Unlock()
+
+	if ownsCleanup {
+		// Serve has returned. Close any remaining active connections,
+		// cancel request contexts, and retire the runtime.
+		if srv != nil {
+			_ = srv.Close()
+		}
+
+		if forceCancel != nil {
+			forceCancel()
+		}
+
+		s.retireRuntimes(rt)
+
+		s.completeShutdown(nil)
+	}
+
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		return nil
+	}
+
+	if s.logger != nil {
+		s.logger.Error("server stopped", "error", serveErr)
+	}
+
+	return serveErr
 }

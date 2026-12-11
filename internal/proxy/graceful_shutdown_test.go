@@ -180,7 +180,10 @@ func TestGracefulShutdown_ForceCancellation(t *testing.T) {
 		startDone <- server.Start("127.0.0.1:0")
 	}()
 
-	addr := server.WaitStarted()
+	addr, err := server.WaitStarted()
+	if err != nil {
+		t.Fatalf("server failed to start: %v", err)
+	}
 
 	requestDone := make(chan error, 1)
 

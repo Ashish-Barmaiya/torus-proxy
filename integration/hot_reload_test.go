@@ -289,7 +289,10 @@ func TestGracefulShutdown_DrainsRequests(t *testing.T) {
 		if err != nil {
 			t.Fatalf("shutdown failed: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+
+	// Allow the 2s graceful-shutdown window, the 5s forced-shutdown
+	// window, and a small margin for shutdown polling.
+	case <-time.After(8 * time.Second):
 		t.Fatal("shutdown timed out")
 	}
 

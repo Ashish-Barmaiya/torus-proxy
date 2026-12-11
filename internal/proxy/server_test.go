@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -10,7 +11,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"torus-proxy/internal/routing"
 	"torus-proxy/internal/runtime"
@@ -28,10 +31,78 @@ import (
 
 var testLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
+type closeTrackingListener struct {
+	net.Listener
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newCloseTrackingListener(ln net.Listener) *closeTrackingListener {
+	return &closeTrackingListener{
+		Listener: ln,
+		closed:   make(chan struct{}),
+	}
+}
+
+func (l *closeTrackingListener) Close() error {
+	var err error
+
+	l.once.Do(func() {
+		err = l.Listener.Close()
+		close(l.closed)
+	})
+
+	return err
+}
+
+func waitForServerState(
+	t *testing.T,
+	server *Server,
+	expected serverState,
+) {
+	t.Helper()
+
+	deadline := time.Now().Add(2 * time.Second)
+
+	for serverState(server.state.Load()) != expected {
+		if time.Now().After(deadline) {
+			t.Fatalf(
+				"timed out waiting for server state %v; current state is %v",
+				expected,
+				serverState(server.state.Load()),
+			)
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func realServerStartDeps() serverStartDeps {
+	return serverStartDeps{
+		listen: net.Listen,
+		serve: func(srv *http.Server, ln net.Listener) error {
+			return srv.Serve(ln)
+		},
+	}
+}
+
 // markServerRunningForTest marks a server as running for tests that bypass Start
 func markServerRunningForTest(server *Server) {
 	server.state.Store(uint32(serverRunning))
 	server.ready.Store(true)
+}
+
+func newRunningServerForShutdownTest(
+	rt *runtime.Runtime,
+) *Server {
+	server := NewServer(rt, testLogger)
+
+	server.srv = &http.Server{}
+	server.forceCancel = func() {}
+	server.state.Store(uint32(serverRunning))
+	server.ready.Store(true)
+
+	return server
 }
 
 // buildRuntime creates a test runtime with the given upstreams routed under /api
@@ -61,6 +132,39 @@ func buildRuntime(t *testing.T, generation uint64, targetURLs []string) *runtime
 		false,
 		nil,
 	)
+}
+
+func buildRuntimeBlockedOnStop(
+	t *testing.T,
+	generation uint64,
+) (*runtime.Runtime, <-chan struct{}, func()) {
+	t.Helper()
+
+	stopStarted := make(chan struct{})
+
+	rt := runtime.NewRuntime(
+		generation,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		func() {
+			close(stopStarted)
+		},
+	)
+
+	// Keep Runtime.Stop() blocked until the test explicitly releases it.
+	rt.AddWorker()
+
+	var releaseOnce sync.Once
+
+	releaseWorker := func() {
+		releaseOnce.Do(rt.DoneWorker)
+	}
+
+	t.Cleanup(releaseWorker)
+
+	return rt, stopStarted, releaseWorker
 }
 
 // buildTracingRuntime creates a test runtime with observability enabled.
@@ -1165,7 +1269,7 @@ func TestServerStart_UnexpectedServeFailureStopsServer(t *testing.T) {
 
 	// Wait until Start() has successfully created the listener
 	select {
-	case <-server.started:
+	case <-server.startDone:
 		// Listener is ready
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for server listener")
@@ -1213,4 +1317,3459 @@ func TestServerStart_UnexpectedServeFailureStopsServer(t *testing.T) {
 	if server.ready.Load() {
 		t.Fatal("server must not remain ready after unexpected Serve failure")
 	}
+}
+
+func TestServerStart_ListenerFailureWaitsForRuntimeCleanup(t *testing.T) {
+	rt, stopStarted, releaseWorker := buildRuntimeBlockedOnStop(t, 1)
+	server := NewServer(rt, testLogger)
+
+	// Occupy the address to force net.Listen() to fail.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("create blocking listener: %v", err)
+	}
+	defer listener.Close()
+
+	startDone := make(chan error, 1)
+
+	go func() {
+		startDone <- server.Start(listener.Addr().String())
+	}()
+
+	// Runtime.Stop() must have started before testing concurrent shutdown.
+	select {
+	case <-stopStarted:
+	case err := <-startDone:
+		t.Fatalf("Start returned before runtime cleanup signal: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runtime cleanup to start")
+	}
+
+	shutdownDone := make(chan error, 1)
+
+	go func() {
+		shutdownDone <- server.Shutdown(time.Second)
+	}()
+
+	// Shutdown must not report success while Runtime.Stop() is blocked.
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("Shutdown returned before runtime cleanup completed: %v", err)
+	case <-time.After(100 * time.Millisecond):
+		// Expected.
+	}
+
+	releaseWorker()
+
+	select {
+	case err := <-startDone:
+		if err == nil {
+			t.Fatal("expected listener creation failure")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return after runtime cleanup")
+	}
+
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not return after runtime cleanup")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+}
+
+func TestServerStart_UnexpectedServeFailureWaitsForRuntimeCleanup(
+	t *testing.T,
+) {
+	rt, stopStarted, releaseWorker := buildRuntimeBlockedOnStop(t, 1)
+	server := NewServer(rt, testLogger)
+
+	startDone := make(chan error, 1)
+
+	go func() {
+		startDone <- server.Start("127.0.0.1:0")
+	}()
+
+	select {
+	case <-server.startDone:
+		// Listener successfully created.
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server listener")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+
+	for serverState(server.state.Load()) != serverRunning {
+		if time.Now().After(deadline) {
+			t.Fatalf(
+				"server did not become running, got %v",
+				serverState(server.state.Load()),
+			)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if server.listener == nil {
+		t.Fatal("server listener is nil")
+	}
+
+	if err := server.listener.Close(); err != nil {
+		t.Fatalf("close server listener: %v", err)
+	}
+
+	select {
+	case <-stopStarted:
+	case err := <-startDone:
+		t.Fatalf("Start returned before runtime cleanup signal: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runtime cleanup to start")
+	}
+
+	shutdownDone := make(chan error, 1)
+
+	go func() {
+		shutdownDone <- server.Shutdown(time.Second)
+	}()
+
+	// A concurrent Shutdown must wait for the cleanup owned by Start().
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("Shutdown returned before runtime cleanup completed: %v", err)
+	case <-time.After(100 * time.Millisecond):
+		// Expected.
+	}
+
+	releaseWorker()
+
+	select {
+	case err := <-startDone:
+		if err == nil {
+			t.Fatal("expected unexpected Serve failure")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return after runtime cleanup")
+	}
+
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not return after runtime cleanup")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+}
+
+func TestServerShutdown_BeforeStartPreventsStart(t *testing.T) {
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		nil,
+	)
+
+	server := NewServer(rt, testLogger)
+
+	if err := server.Shutdown(time.Second); err != nil {
+		t.Fatalf("shutdown failed: %v", err)
+	}
+
+	addr, startResultErr := server.WaitStarted()
+
+	if addr != "" {
+		t.Fatalf("startup address = %q, want empty", addr)
+	}
+
+	if !errors.Is(startResultErr, ErrServerStopped) {
+		t.Fatalf(
+			"startup result = %v, want ErrServerStopped",
+			startResultErr,
+		)
+	}
+
+	if err := server.Start("127.0.0.1:0"); !errors.Is(err, ErrServerStopped) {
+		t.Fatalf("Start error = %v, want ErrServerStopped", err)
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+
+	if server.ready.Load() {
+		t.Fatal("server became ready after shutdown")
+	}
+}
+
+func TestServerStart_ConcurrentCallsOnlyOneStarts(t *testing.T) {
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		nil,
+	)
+
+	server := NewServer(rt, testLogger)
+
+	listenEntered := make(chan struct{})
+	releaseListen := make(chan struct{})
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseListen)
+		})
+	}
+	defer release()
+
+	deps := realServerStartDeps()
+	deps.listen = func(network, address string) (net.Listener, error) {
+		close(listenEntered)
+		<-releaseListen
+
+		return net.Listen(network, address)
+	}
+
+	firstStartResult := make(chan error, 1)
+
+	go func() {
+		firstStartResult <- server.start("127.0.0.1:0", deps)
+	}()
+
+	select {
+	case <-listenEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Start did not reach listener creation")
+	}
+
+	// The first Start owns the STARTING state.
+	if got := serverState(server.state.Load()); got != serverStarting {
+		t.Fatalf("server state = %v, want serverStarting", got)
+	}
+
+	// A second Start must be rejected.
+	secondErr := server.Start("127.0.0.1:0")
+
+	if !errors.Is(secondErr, ErrServerAlreadyStarted) {
+		t.Fatalf(
+			"second Start error = %v, want ErrServerAlreadyStarted",
+			secondErr,
+		)
+	}
+
+	// Allow the first Start to continue.
+	release()
+
+	addr, err := server.WaitStarted()
+	if err != nil {
+		t.Fatalf("first startup failed: %v", err)
+	}
+
+	if addr == "" {
+		t.Fatal("successful startup returned an empty address")
+	}
+
+	if got := serverState(server.state.Load()); got != serverRunning {
+		t.Fatalf("server state = %v, want serverRunning", got)
+	}
+
+	if err := server.Shutdown(5 * time.Second); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+
+	select {
+	case err := <-firstStartResult:
+		if err != nil {
+			t.Fatalf("first Start returned an error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Start did not return after shutdown")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+}
+
+func TestServerStart_ShutdownBeforeListenerPublication(t *testing.T) {
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		nil,
+	)
+
+	server := NewServer(rt, testLogger)
+
+	listenEntered := make(chan struct{})
+	releaseListen := make(chan struct{})
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseListen)
+		})
+	}
+	defer release()
+
+	var createdListener *closeTrackingListener
+
+	deps := realServerStartDeps()
+	deps.listen = func(network, address string) (net.Listener, error) {
+		close(listenEntered)
+		<-releaseListen
+
+		ln, err := net.Listen(network, address)
+		if err != nil {
+			return nil, err
+		}
+
+		createdListener = newCloseTrackingListener(ln)
+		return createdListener, nil
+	}
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.start("127.0.0.1:0", deps)
+	}()
+
+	select {
+	case <-listenEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not reach listener creation")
+	}
+
+	shutdownResult := make(chan error, 1)
+
+	go func() {
+		shutdownResult <- server.Shutdown(5 * time.Second)
+	}()
+
+	waitForServerState(t, server, serverShuttingDown)
+
+	// Listener creation finishes only after Shutdown owns the lifecycle.
+	release()
+
+	addr, startErr := server.WaitStarted()
+
+	if addr != "" {
+		t.Fatalf("startup address = %q, want empty", addr)
+	}
+
+	if !errors.Is(startErr, ErrServerShuttingDown) {
+		t.Fatalf(
+			"startup error = %v, want ErrServerShuttingDown",
+			startErr,
+		)
+	}
+
+	select {
+	case err := <-startResult:
+		if err != nil {
+			t.Fatalf("Start returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return after startup was aborted")
+	}
+
+	select {
+	case err := <-shutdownResult:
+		if err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not complete")
+	}
+
+	if createdListener == nil {
+		t.Fatal("listener was not created")
+	}
+
+	select {
+	case <-createdListener.closed:
+		// Expected: Start closed its unpublished listener.
+	default:
+		t.Fatal("unpublished listener was not closed")
+	}
+
+	if server.srv != nil {
+		t.Fatal("HTTP server was published even though shutdown won")
+	}
+
+	if server.ready.Load() {
+		t.Fatal("server remained ready after shutdown")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+}
+
+func TestServerStart_ShutdownBeforeServeRegistration(t *testing.T) {
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		nil,
+	)
+
+	server := NewServer(rt, testLogger)
+
+	serveEntered := make(chan struct{})
+	releaseServe := make(chan struct{})
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseServe)
+		})
+	}
+	defer release()
+
+	var createdListener *closeTrackingListener
+
+	deps := realServerStartDeps()
+
+	deps.listen = func(network, address string) (net.Listener, error) {
+		ln, err := net.Listen(network, address)
+		if err != nil {
+			return nil, err
+		}
+
+		createdListener = newCloseTrackingListener(ln)
+		return createdListener, nil
+	}
+
+	deps.serve = func(srv *http.Server, ln net.Listener) error {
+		// Resources are already published at this point.
+		// Serve has not registered the listener yet.
+		close(serveEntered)
+
+		<-releaseServe
+
+		return srv.Serve(ln)
+	}
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.start("127.0.0.1:0", deps)
+	}()
+
+	select {
+	case <-serveEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not reach the Serve barrier")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStarting {
+		t.Fatalf("server state = %v, want serverStarting", got)
+	}
+
+	if server.srv == nil {
+		t.Fatal("expected HTTP server resources to be published")
+	}
+
+	shutdownResult := make(chan error, 1)
+
+	go func() {
+		shutdownResult <- server.Shutdown(5 * time.Second)
+	}()
+
+	// Shutdown must claim the lifecycle while Serve is paused.
+	waitForServerState(t, server, serverShuttingDown)
+
+	// Allow the real Serve call to register the listener.
+	release()
+
+	addr, startErr := server.WaitStarted()
+
+	if addr != "" {
+		t.Fatalf("startup address = %q, want empty", addr)
+	}
+
+	if !errors.Is(startErr, ErrServerShuttingDown) {
+		t.Fatalf(
+			"startup error = %v, want ErrServerShuttingDown",
+			startErr,
+		)
+	}
+
+	// Shutdown is intentional, so Start must return normally.
+	select {
+	case err := <-startResult:
+		if err != nil {
+			t.Fatalf("Start returned unexpected error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after shutdown")
+	}
+
+	select {
+	case err := <-shutdownResult:
+		if err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown did not complete")
+	}
+
+	if createdListener == nil {
+		t.Fatal("listener was not created")
+	}
+
+	select {
+	case <-createdListener.closed:
+		// Expected.
+	default:
+		t.Fatal("listener was not closed")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+
+	if server.ready.Load() {
+		t.Fatal("server remained ready after shutdown")
+	}
+}
+
+func TestServerWaitStarted_MultipleWaiters(t *testing.T) {
+	const waiterCount = 8
+
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		nil,
+	)
+
+	server := NewServer(rt, testLogger)
+
+	type result struct {
+		addr string
+		err  error
+	}
+
+	waitersReady := make(chan struct{}, waiterCount)
+	results := make(chan result, waiterCount)
+
+	for range waiterCount {
+		go func() {
+			waitersReady <- struct{}{}
+
+			addr, err := server.WaitStarted()
+			results <- result{
+				addr: addr,
+				err:  err,
+			}
+		}()
+	}
+
+	// Ensure all waiter goroutines have been launched before startup.
+	for range waiterCount {
+		select {
+		case <-waitersReady:
+		case <-time.After(2 * time.Second):
+			t.Fatal("not all WaitStarted callers were launched")
+		}
+	}
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.Start("127.0.0.1:0")
+	}()
+
+	var expectedAddr string
+
+	for range waiterCount {
+		select {
+		case got := <-results:
+			if got.err != nil {
+				t.Fatalf("WaitStarted returned error: %v", got.err)
+			}
+
+			if got.addr == "" {
+				t.Fatal("WaitStarted returned an empty address")
+			}
+
+			if expectedAddr == "" {
+				expectedAddr = got.addr
+			} else if got.addr != expectedAddr {
+				t.Fatalf(
+					"WaitStarted returned inconsistent addresses: %q and %q",
+					expectedAddr,
+					got.addr,
+				)
+			}
+
+		case <-time.After(5 * time.Second):
+			t.Fatal("not all WaitStarted callers returned")
+		}
+	}
+
+	if err := server.Shutdown(5 * time.Second); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+
+	select {
+	case err := <-startResult:
+		if err != nil {
+			t.Fatalf("Start returned an error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return after shutdown")
+	}
+}
+
+func TestServerWaitStarted_MultipleWaitersOnFailure(t *testing.T) {
+	const waiterCount = 8
+
+	expectedErr := errors.New("injected listener failure")
+
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		nil,
+	)
+
+	server := NewServer(rt, testLogger)
+
+	type result struct {
+		addr string
+		err  error
+	}
+
+	waitersReady := make(chan struct{}, waiterCount)
+	results := make(chan result, waiterCount)
+
+	for range waiterCount {
+		go func() {
+			waitersReady <- struct{}{}
+
+			addr, err := server.WaitStarted()
+			results <- result{
+				addr: addr,
+				err:  err,
+			}
+		}()
+	}
+
+	for range waiterCount {
+		select {
+		case <-waitersReady:
+		case <-time.After(2 * time.Second):
+			t.Fatal("not all WaitStarted callers were launched")
+		}
+	}
+
+	deps := realServerStartDeps()
+	deps.listen = func(network, address string) (net.Listener, error) {
+		return nil, expectedErr
+	}
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.start("127.0.0.1:0", deps)
+	}()
+
+	for range waiterCount {
+		select {
+		case got := <-results:
+			if got.addr != "" {
+				t.Fatalf("startup address = %q, want empty", got.addr)
+			}
+
+			if !errors.Is(got.err, expectedErr) {
+				t.Fatalf(
+					"WaitStarted error = %v, want %v",
+					got.err,
+					expectedErr,
+				)
+			}
+
+		case <-time.After(5 * time.Second):
+			t.Fatal("not all WaitStarted callers returned")
+		}
+	}
+
+	select {
+	case err := <-startResult:
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("Start error = %v, want %v", err, expectedErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return after listener failure")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+
+	// A caller arriving after startup failure must see the same result.
+	addr, err := server.WaitStarted()
+
+	if addr != "" {
+		t.Fatalf("late WaitStarted address = %q, want empty", addr)
+	}
+
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("late WaitStarted error = %v, want %v", err, expectedErr)
+	}
+}
+
+func TestServerStart_ServeFailureBeforeAccept(t *testing.T) {
+	expectedErr := errors.New("injected Serve failure")
+
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		nil,
+	)
+
+	server := NewServer(rt, testLogger)
+
+	var createdListener *closeTrackingListener
+
+	deps := realServerStartDeps()
+
+	deps.listen = func(network, address string) (net.Listener, error) {
+		ln, err := net.Listen(network, address)
+		if err != nil {
+			return nil, err
+		}
+
+		createdListener = newCloseTrackingListener(ln)
+		return createdListener, nil
+	}
+
+	deps.serve = func(srv *http.Server, ln net.Listener) error {
+		// Simulate a Serve failure before Accept is reached.
+		_ = ln.Close()
+		return expectedErr
+	}
+
+	startErr := server.start("127.0.0.1:0", deps)
+
+	if !errors.Is(startErr, expectedErr) {
+		t.Fatalf("Start error = %v, want %v", startErr, expectedErr)
+	}
+
+	addr, waitErr := server.WaitStarted()
+
+	if addr != "" {
+		t.Fatalf("startup address = %q, want empty", addr)
+	}
+
+	if !errors.Is(waitErr, expectedErr) {
+		t.Fatalf("WaitStarted error = %v, want %v", waitErr, expectedErr)
+	}
+
+	if createdListener == nil {
+		t.Fatal("listener was not created")
+	}
+
+	select {
+	case <-createdListener.closed:
+		// Expected.
+	default:
+		t.Fatal("listener was not closed after Serve failure")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+
+	if server.ready.Load() {
+		t.Fatal("server remained ready after Serve failure")
+	}
+}
+
+func TestAcceptSignalListener_SignalsOnFirstAccept(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen failed: %v", err)
+	}
+
+	wrapped := newAcceptSignalListener(ln)
+
+	acceptResult := make(chan error, 1)
+
+	go func() {
+		_, err := wrapped.Accept()
+		acceptResult <- err
+	}()
+
+	// The notification must close as soon as Accept is entered,
+	// without waiting for a connection.
+	select {
+	case <-wrapped.accepted:
+		// Expected.
+	case <-time.After(2 * time.Second):
+		_ = ln.Close()
+		t.Fatal("Accept notification was not signalled")
+	}
+
+	// Closing the underlying listener releases the blocked Accept.
+	if err := ln.Close(); err != nil {
+		t.Fatalf("listener Close failed: %v", err)
+	}
+
+	select {
+	case err := <-acceptResult:
+		if err == nil {
+			t.Fatal("Accept returned nil error after listener closure")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Accept did not return after listener closure")
+	}
+
+	// Calling Accept again must not attempt to close the notification
+	// channel a second time.
+	_, err = wrapped.Accept()
+	if err == nil {
+		t.Fatal("second Accept returned nil error on a closed listener")
+	}
+
+	select {
+	case <-wrapped.accepted:
+		// The notification remains closed.
+	default:
+		t.Fatal("Accept notification unexpectedly became open")
+	}
+}
+
+func TestServerStart_ListenerFailureRacesWithShutdown(t *testing.T) {
+	expectedErr := errors.New("injected listener failure")
+
+	stopStarted := make(chan struct{})
+	var stopStartedOnce sync.Once
+
+	var stopMu sync.Mutex
+	stopCalls := 0
+
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		func() {
+			stopMu.Lock()
+			stopCalls++
+			stopMu.Unlock()
+
+			stopStartedOnce.Do(func() {
+				close(stopStarted)
+			})
+		},
+	)
+
+	// Keep Runtime.Stop() blocked until the test releases this worker.
+	rt.AddWorker()
+
+	var releaseWorkerOnce sync.Once
+	releaseWorker := func() {
+		releaseWorkerOnce.Do(rt.DoneWorker)
+	}
+	t.Cleanup(releaseWorker)
+
+	server := NewServer(rt, testLogger)
+
+	listenEntered := make(chan struct{})
+	releaseListen := make(chan struct{})
+
+	var releaseListenOnce sync.Once
+	releaseListenFunc := func() {
+		releaseListenOnce.Do(func() {
+			close(releaseListen)
+		})
+	}
+	t.Cleanup(releaseListenFunc)
+
+	deps := realServerStartDeps()
+
+	deps.listen = func(network, address string) (net.Listener, error) {
+		close(listenEntered)
+
+		// Pause listener creation until Shutdown owns the lifecycle.
+		<-releaseListen
+
+		return nil, expectedErr
+	}
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.start("127.0.0.1:0", deps)
+	}()
+
+	select {
+	case <-listenEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not reach listener creation")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStarting {
+		t.Fatalf("server state = %v, want serverStarting", got)
+	}
+
+	shutdownResult := make(chan error, 1)
+
+	go func() {
+		shutdownResult <- server.Shutdown(5 * time.Second)
+	}()
+
+	// Ensure Shutdown has claimed lifecycle ownership before
+	// allowing listener creation to fail.
+	waitForServerState(t, server, serverShuttingDown)
+
+	// Release listener creation using the idempotent release function.
+	releaseListenFunc()
+
+	// Start must return the actual listener failure.
+	select {
+	case err := <-startResult:
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("Start error = %v, want %v", err, expectedErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return after listener failure")
+	}
+
+	// WaitStarted must publish the same failure.
+	addr, err := server.WaitStarted()
+
+	if addr != "" {
+		t.Fatalf("startup address = %q, want empty", addr)
+	}
+
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("WaitStarted error = %v, want %v", err, expectedErr)
+	}
+
+	// Shutdown owns cleanup and must have reached Runtime.Stop().
+	select {
+	case <-stopStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not begin runtime cleanup")
+	}
+
+	// Runtime.Stop() must remain blocked while the worker is active.
+	// Release it so shutdown can finish.
+	releaseWorker()
+
+	select {
+	case err := <-shutdownResult:
+		if err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not finish after runtime cleanup")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+
+	if server.ready.Load() {
+		t.Fatal("server remained ready after shutdown")
+	}
+
+	stopMu.Lock()
+	gotStopCalls := stopCalls
+	stopMu.Unlock()
+
+	if gotStopCalls != 1 {
+		t.Fatalf(
+			"runtime stop callback called %d times, want 1",
+			gotStopCalls,
+		)
+	}
+}
+
+func TestServerStart_UnexpectedServeFailureRacesWithShutdown(t *testing.T) {
+	expectedErr := errors.New("injected unexpected Serve failure")
+
+	stopStarted := make(chan struct{})
+	var stopStartedOnce sync.Once
+
+	var stopMu sync.Mutex
+	stopCalls := 0
+
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		func() {
+			stopMu.Lock()
+			stopCalls++
+			stopMu.Unlock()
+
+			stopStartedOnce.Do(func() {
+				close(stopStarted)
+			})
+		},
+	)
+
+	// Keep Runtime.Stop() blocked until explicitly released.
+	rt.AddWorker()
+
+	var releaseWorkerOnce sync.Once
+	releaseWorker := func() {
+		releaseWorkerOnce.Do(rt.DoneWorker)
+	}
+	t.Cleanup(releaseWorker)
+
+	server := NewServer(rt, testLogger)
+
+	serveReturned := make(chan struct{})
+	releaseServeResult := make(chan struct{})
+
+	var releaseServeOnce sync.Once
+	releaseServe := func() {
+		releaseServeOnce.Do(func() {
+			close(releaseServeResult)
+		})
+	}
+	t.Cleanup(releaseServe)
+
+	deps := realServerStartDeps()
+
+	deps.serve = func(
+		srv *http.Server,
+		ln net.Listener,
+	) error {
+		// Run the real HTTP server.
+		err := srv.Serve(ln)
+
+		// Signal that the real Serve operation has returned.
+		close(serveReturned)
+
+		// Pause before returning its result to Start().
+		// This allows Shutdown to own the lifecycle first.
+		<-releaseServeResult
+
+		// Inject an unexpected error to exercise the competing
+		// lifecycle completion path.
+		if errors.Is(err, http.ErrServerClosed) {
+			return expectedErr
+		}
+
+		return err
+	}
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.start("127.0.0.1:0", deps)
+	}()
+
+	// Wait for successful startup and listener registration.
+	addr, err := server.WaitStarted()
+	if err != nil {
+		t.Fatalf("server failed to start: %v", err)
+	}
+
+	if addr == "" {
+		t.Fatal("successful startup returned an empty address")
+	}
+
+	if got := serverState(server.state.Load()); got != serverRunning {
+		t.Fatalf("server state = %v, want serverRunning", got)
+	}
+
+	// Begin shutdown. This goroutine becomes the cleanup owner.
+	shutdownResult := make(chan error, 1)
+
+	go func() {
+		shutdownResult <- server.Shutdown(5 * time.Second)
+	}()
+
+	// Ensure Shutdown has claimed the lifecycle.
+	waitForServerState(t, server, serverShuttingDown)
+
+	// The real Serve operation should return because Shutdown closes
+	// the listener. Our injected function is still holding its result.
+	select {
+	case <-serveReturned:
+		// Expected.
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not return after Shutdown closed the listener")
+	}
+
+	// Shutdown must have started runtime cleanup and must be blocked
+	// waiting for the registered worker.
+	select {
+	case <-stopStarted:
+		// Expected.
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not begin runtime cleanup")
+	}
+
+	// Now allow Start to observe the injected Serve failure.
+	releaseServe()
+
+	select {
+	case err := <-startResult:
+		if !errors.Is(err, expectedErr) {
+			t.Fatalf("Start error = %v, want %v", err, expectedErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return after Serve failure")
+	}
+
+	// Start must not have completed shutdown itself.
+	// The registered worker still prevents Runtime.Stop() from finishing.
+	select {
+	case err := <-shutdownResult:
+		t.Fatalf(
+			"Shutdown returned before runtime worker was released: %v",
+			err,
+		)
+	default:
+		// Expected.
+	}
+
+	if got := serverState(server.state.Load()); got != serverShuttingDown {
+		t.Fatalf("server state = %v, want serverShuttingDown", got)
+	}
+
+	// Allow the shutdown owner to finish runtime cleanup.
+	releaseWorker()
+
+	select {
+	case err := <-shutdownResult:
+		if err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not complete after runtime cleanup")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+
+	if server.ready.Load() {
+		t.Fatal("server remained ready after shutdown")
+	}
+
+	stopMu.Lock()
+	gotStopCalls := stopCalls
+	stopMu.Unlock()
+
+	if gotStopCalls != 1 {
+		t.Fatalf(
+			"runtime stop callback called %d times, want 1",
+			gotStopCalls,
+		)
+	}
+}
+
+func TestServerShutdown_ForcedCloseAfterSecondTimeout(t *testing.T) {
+	firstErr := errors.New("first graceful shutdown failed")
+	secondErr := errors.New("second graceful shutdown failed")
+
+	gracefulCalls := 0
+	closeCalls := 0
+	forceCancelCalls := 0
+	runtimeStopCalls := 0
+
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		func() {
+			runtimeStopCalls++
+		},
+	)
+
+	server := newRunningServerForShutdownTest(rt)
+
+	server.forceCancel = func() {
+		forceCancelCalls++
+	}
+
+	deps := serverShutdownDeps{
+		gracefulShutdown: func(
+			srv *http.Server,
+			ctx context.Context,
+		) error {
+			gracefulCalls++
+
+			if gracefulCalls == 1 {
+				return firstErr
+			}
+
+			return secondErr
+		},
+		close: func(srv *http.Server) error {
+			closeCalls++
+			return nil
+		},
+	}
+
+	err := server.shutdown(time.Second, deps)
+
+	if !errors.Is(err, secondErr) {
+		t.Fatalf("Shutdown error = %v, want second graceful error", err)
+	}
+
+	if errors.Is(err, firstErr) {
+		t.Fatalf("Shutdown error unexpectedly contains first error: %v", err)
+	}
+
+	if gracefulCalls != 2 {
+		t.Fatalf("graceful shutdown calls = %d, want 2", gracefulCalls)
+	}
+
+	if closeCalls != 1 {
+		t.Fatalf("Close calls = %d, want 1", closeCalls)
+	}
+
+	if forceCancelCalls != 1 {
+		t.Fatalf("forceCancel calls = %d, want 1", forceCancelCalls)
+	}
+
+	if runtimeStopCalls != 1 {
+		t.Fatalf("runtime stop calls = %d, want 1", runtimeStopCalls)
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+
+	if server.ready.Load() {
+		t.Fatal("server remained ready after shutdown")
+	}
+
+	if !errors.Is(server.shutdownErr, secondErr) {
+		t.Fatalf("stored shutdown error = %v, want %v", server.shutdownErr, secondErr)
+	}
+
+	select {
+	case <-server.shutdownDone:
+		// Expected: shutdown completion was published.
+	default:
+		t.Fatal("shutdownDone was not closed")
+	}
+}
+
+func TestServerShutdown_ForcedCloseFailure(t *testing.T) {
+	firstErr := errors.New("first graceful shutdown failed")
+	secondErr := errors.New("second graceful shutdown failed")
+	closeErr := errors.New("forced connection close failed")
+
+	gracefulCalls := 0
+	closeCalls := 0
+	runtimeStopCalls := 0
+
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		func() {
+			runtimeStopCalls++
+		},
+	)
+
+	server := newRunningServerForShutdownTest(rt)
+
+	server.forceCancel = func() {}
+
+	deps := serverShutdownDeps{
+		gracefulShutdown: func(
+			srv *http.Server,
+			ctx context.Context,
+		) error {
+			gracefulCalls++
+
+			if gracefulCalls == 1 {
+				return firstErr
+			}
+
+			return secondErr
+		},
+		close: func(srv *http.Server) error {
+			closeCalls++
+			return closeErr
+		},
+	}
+
+	err := server.shutdown(time.Second, deps)
+
+	if err == nil {
+		t.Fatal("expected shutdown error")
+	}
+
+	if !errors.Is(err, secondErr) {
+		t.Errorf("shutdown error does not contain second graceful error: %v", err)
+	}
+
+	if !errors.Is(err, closeErr) {
+		t.Errorf("shutdown error does not contain Close error: %v", err)
+	}
+
+	if gracefulCalls != 2 {
+		t.Errorf("graceful shutdown calls = %d, want 2", gracefulCalls)
+	}
+
+	if closeCalls != 1 {
+		t.Errorf("Close calls = %d, want 1", closeCalls)
+	}
+
+	if runtimeStopCalls != 1 {
+		t.Errorf("runtime stop calls = %d, want 1", runtimeStopCalls)
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Errorf("server state = %v, want serverStopped", got)
+	}
+
+	select {
+	case <-server.shutdownDone:
+		// Expected: even a failed shutdown attempt is terminal.
+	default:
+		t.Error("shutdownDone was not closed")
+	}
+}
+
+func TestServerShutdown_ConcurrentCallersReceiveSameFailure(t *testing.T) {
+	firstErr := errors.New("first graceful shutdown failed")
+	secondErr := errors.New("second graceful shutdown failed")
+
+	gracefulEntered := make(chan struct{})
+	releaseGraceful := make(chan struct{})
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseGraceful)
+		})
+	}
+	t.Cleanup(release)
+
+	var gracefulCalls int
+	var closeCalls int
+	var runtimeStopCalls int
+	var mu sync.Mutex
+
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		func() {
+			mu.Lock()
+			runtimeStopCalls++
+			mu.Unlock()
+		},
+	)
+
+	server := newRunningServerForShutdownTest(rt)
+	server.forceCancel = func() {}
+
+	firstDeps := serverShutdownDeps{
+		gracefulShutdown: func(
+			srv *http.Server,
+			ctx context.Context,
+		) error {
+			mu.Lock()
+			gracefulCalls++
+			call := gracefulCalls
+			mu.Unlock()
+
+			if call == 1 {
+				close(gracefulEntered)
+				<-releaseGraceful
+				return firstErr
+			}
+
+			return secondErr
+		},
+		close: func(srv *http.Server) error {
+			mu.Lock()
+			closeCalls++
+			mu.Unlock()
+			return nil
+		},
+	}
+
+	firstResult := make(chan error, 1)
+
+	go func() {
+		firstResult <- server.shutdown(time.Second, firstDeps)
+	}()
+
+	select {
+	case <-gracefulEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first shutdown did not enter graceful shutdown")
+	}
+
+	// The first caller is blocked inside its graceful shutdown attempt.
+	// Start a second caller while the first owns the lifecycle.
+	secondCallerStarted := make(chan struct{})
+	secondResult := make(chan error, 1)
+
+	var secondDepsCalls int
+
+	secondDeps := serverShutdownDeps{
+		gracefulShutdown: func(
+			srv *http.Server,
+			ctx context.Context,
+		) error {
+			secondDepsCalls++
+			return nil
+		},
+		close: func(srv *http.Server) error {
+			secondDepsCalls++
+			return nil
+		},
+	}
+
+	go func() {
+		close(secondCallerStarted)
+		secondResult <- server.shutdown(time.Second, secondDeps)
+	}()
+
+	select {
+	case <-secondCallerStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second shutdown caller did not start")
+	}
+
+	// Let the first shutdown owner continue.
+	release()
+
+	var firstErrResult error
+	select {
+	case firstErrResult = <-firstResult:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first shutdown caller did not finish")
+	}
+
+	var secondErrResult error
+	select {
+	case secondErrResult = <-secondResult:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second shutdown caller did not finish")
+	}
+
+	if !errors.Is(firstErrResult, secondErr) {
+		t.Fatalf("first caller error = %v, want second graceful error", firstErrResult)
+	}
+
+	if !errors.Is(secondErrResult, secondErr) {
+		t.Fatalf("second caller error = %v, want same shutdown error", secondErrResult)
+	}
+
+	if firstErrResult != secondErrResult {
+		t.Fatalf(
+			"callers received different error values: first=%v, second=%v",
+			firstErrResult,
+			secondErrResult,
+		)
+	}
+
+	mu.Lock()
+	gotGracefulCalls := gracefulCalls
+	gotCloseCalls := closeCalls
+	gotRuntimeStopCalls := runtimeStopCalls
+	mu.Unlock()
+
+	if gotGracefulCalls != 2 {
+		t.Errorf("graceful shutdown calls = %d, want 2", gotGracefulCalls)
+	}
+
+	if gotCloseCalls != 1 {
+		t.Errorf("Close calls = %d, want 1", gotCloseCalls)
+	}
+
+	if gotRuntimeStopCalls != 1 {
+		t.Errorf("runtime stop calls = %d, want 1", gotRuntimeStopCalls)
+	}
+
+	if secondDepsCalls != 0 {
+		t.Errorf("second caller executed its dependencies %d times, want 0", secondDepsCalls)
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Errorf("server state = %v, want serverStopped", got)
+	}
+}
+
+func TestServerShutdown_RuntimeStoppedExactlyOnce(t *testing.T) {
+	const callerCount = 8
+
+	gracefulEntered := make(chan struct{})
+	releaseGraceful := make(chan struct{})
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseGraceful)
+		})
+	}
+	t.Cleanup(release)
+
+	var mu sync.Mutex
+	gracefulCalls := 0
+	closeCalls := 0
+	runtimeStopCalls := 0
+
+	rt := runtime.NewRuntime(
+		1,
+		"",
+		routing.NewRouter(),
+		nil,
+		false,
+		func() {
+			mu.Lock()
+			runtimeStopCalls++
+			mu.Unlock()
+		},
+	)
+
+	server := newRunningServerForShutdownTest(rt)
+
+	deps := serverShutdownDeps{
+		gracefulShutdown: func(
+			srv *http.Server,
+			ctx context.Context,
+		) error {
+			mu.Lock()
+			gracefulCalls++
+			mu.Unlock()
+
+			close(gracefulEntered)
+			<-releaseGraceful
+
+			return nil
+		},
+		close: func(srv *http.Server) error {
+			mu.Lock()
+			closeCalls++
+			mu.Unlock()
+			return nil
+		},
+	}
+
+	results := make(chan error, callerCount)
+
+	// Start the first caller and hold it inside graceful shutdown.
+	go func() {
+		results <- server.shutdown(5*time.Second, deps)
+	}()
+
+	select {
+	case <-gracefulEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first shutdown caller did not enter graceful shutdown")
+	}
+
+	// Launch the remaining callers while the first owns shutdown.
+	callersReady := make(chan struct{}, callerCount-1)
+
+	for range callerCount - 1 {
+		go func() {
+			callersReady <- struct{}{}
+			results <- server.shutdown(5*time.Second, deps)
+		}()
+	}
+
+	for range callerCount - 1 {
+		select {
+		case <-callersReady:
+		case <-time.After(2 * time.Second):
+			t.Fatal("not all concurrent shutdown callers started")
+		}
+	}
+
+	// Allow the exclusive shutdown owner to finish.
+	release()
+
+	for range callerCount {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Errorf("concurrent Shutdown returned error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("not all Shutdown callers completed")
+		}
+	}
+
+	mu.Lock()
+	gotGracefulCalls := gracefulCalls
+	gotCloseCalls := closeCalls
+	gotRuntimeStopCalls := runtimeStopCalls
+	mu.Unlock()
+
+	if gotGracefulCalls != 1 {
+		t.Errorf("graceful shutdown calls = %d, want 1", gotGracefulCalls)
+	}
+
+	if gotCloseCalls != 0 {
+		t.Errorf("Close calls = %d, want 0", gotCloseCalls)
+	}
+
+	if gotRuntimeStopCalls != 1 {
+		t.Errorf("runtime stop calls = %d, want 1", gotRuntimeStopCalls)
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Errorf("server state = %v, want serverStopped", got)
+	}
+
+	select {
+	case <-server.shutdownDone:
+		// Expected.
+	default:
+		t.Error("shutdownDone was not closed")
+	}
+}
+
+func TestServerShutdown_ForcedCloseClosesActiveConnection(t *testing.T) {
+	backendStarted := make(chan struct{})
+	backendContextCanceled := make(chan struct{})
+	releaseBackend := make(chan struct{})
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseBackend)
+		})
+	}
+	t.Cleanup(release)
+
+	backend := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
+		close(backendStarted)
+
+		select {
+		case <-r.Context().Done():
+			close(backendContextCanceled)
+		case <-releaseBackend:
+			return
+		}
+	}))
+	defer backend.Close()
+
+	rt := buildRuntime(t, 1, []string{backend.URL})
+	server := NewServer(rt, testLogger)
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.Start("127.0.0.1:0")
+	}()
+
+	addr, err := server.WaitStarted()
+	if err != nil {
+		t.Fatalf("server failed to start: %v", err)
+	}
+
+	if addr == "" {
+		t.Fatal("server started with an empty address")
+	}
+
+	// Disable explicit context cancellation so this test isolates
+	// the effect of http.Server.Close() on active request connections.
+	server.runtimeMu.Lock()
+	server.forceCancel = func() {}
+	server.runtimeMu.Unlock()
+
+	requestResult := make(chan error, 1)
+
+	go func() {
+		resp, err := http.Get("http://" + addr + "/api")
+		if err != nil {
+			requestResult <- err
+			return
+		}
+
+		defer resp.Body.Close()
+
+		_, err = io.ReadAll(resp.Body)
+		requestResult <- err
+	}()
+
+	// Ensure the request has reached the upstream and is active.
+	select {
+	case <-backendStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not reach the backend")
+	}
+
+	secondErr := errors.New("injected second graceful shutdown failure")
+
+	gracefulCalls := 0
+	closeCalled := make(chan struct{})
+
+	deps := serverShutdownDeps{
+		gracefulShutdown: func(
+			srv *http.Server,
+			ctx context.Context,
+		) error {
+			gracefulCalls++
+			return secondErr
+		},
+		close: func(srv *http.Server) error {
+			close(closeCalled)
+			return srv.Close()
+		},
+	}
+
+	shutdownResult := make(chan error, 1)
+
+	go func() {
+		shutdownResult <- server.shutdown(time.Second, deps)
+	}()
+
+	// Wait until the real http.Server.Close() is invoked.
+	select {
+	case <-closeCalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("forced HTTP server close was not invoked")
+	}
+
+	// Closing the active HTTP connection must cancel the request
+	// context, which must propagate to the upstream request.
+	select {
+	case <-backendContextCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream request context was not cancelled by server Close")
+	}
+
+	// The proxy request must also terminate.
+	select {
+	case <-requestResult:
+		// Expected. The client connection was forcibly closed.
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxy request did not terminate after forced connection close")
+	}
+
+	// Shutdown returns the second graceful-shutdown error, even though
+	// the forced Close succeeded.
+	select {
+	case err := <-shutdownResult:
+		if !errors.Is(err, secondErr) {
+			t.Fatalf("Shutdown error = %v, want %v", err, secondErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Shutdown did not complete")
+	}
+
+	if gracefulCalls != 2 {
+		t.Fatalf("graceful shutdown calls = %d, want 2", gracefulCalls)
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+
+	if server.ready.Load() {
+		t.Fatal("server remained ready after shutdown")
+	}
+
+	// Start must interpret the HTTP server's normal closure as
+	// an intentional shutdown, not as a fatal startup/serve error.
+	select {
+	case err := <-startResult:
+		if err != nil {
+			t.Fatalf("Start returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start did not return after forced server close")
+	}
+}
+
+func TestServerReload_RequestsUseCorrectRuntimeDuringReload(t *testing.T) {
+	requestAStarted := make(chan struct{})
+	releaseA := make(chan struct{})
+
+	var releaseOnce sync.Once
+	releaseRequestA := func() {
+		releaseOnce.Do(func() {
+			close(releaseA)
+		})
+	}
+	t.Cleanup(releaseRequestA)
+
+	backendA := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
+		close(requestAStarted)
+		<-releaseA
+
+		_, _ = w.Write([]byte("runtime-A"))
+	}))
+	defer backendA.Close()
+
+	backendB := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
+		_, _ = w.Write([]byte("runtime-B"))
+	}))
+	defer backendB.Close()
+
+	rt1 := buildRuntime(t, 1, []string{backendA.URL})
+	rt2 := buildRuntime(t, 2, []string{backendB.URL})
+
+	server := NewServer(rt1, testLogger)
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.Start("127.0.0.1:0")
+	}()
+
+	addr, err := server.WaitStarted()
+	if err != nil {
+		t.Fatalf("server failed to start: %v", err)
+	}
+
+	t.Cleanup(func() {
+		releaseRequestA()
+		_ = server.Shutdown(5 * time.Second)
+	})
+
+	type response struct {
+		status int
+		body   string
+		err    error
+	}
+
+	firstRequestResult := make(chan response, 1)
+
+	// This request must acquire Runtime 1 and remain active there.
+	go func() {
+		resp, err := http.Get("http://" + addr + "/api")
+		if err != nil {
+			firstRequestResult <- response{err: err}
+			return
+		}
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+
+		firstRequestResult <- response{
+			status: resp.StatusCode,
+			body:   string(body),
+			err:    err,
+		}
+	}()
+
+	// Ensure the first request has reached Backend A.
+	select {
+	case <-requestAStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first request did not reach Backend A")
+	}
+
+	reloadResult := make(chan error, 1)
+
+	go func() {
+		reloadResult <- server.Reload(rt2)
+	}()
+
+	// Wait until Runtime 2 has actually been installed.
+	deadline := time.Now().Add(3 * time.Second)
+
+	for {
+		current := server.runtime.Load()
+
+		if current != nil && current.Generation == rt2.Generation {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("Runtime 2 was not installed")
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	// Runtime 1 still has an active request. Reload must therefore
+	// still be waiting inside Runtime 1's Stop().
+	select {
+	case err := <-reloadResult:
+		t.Fatalf(
+			"Reload returned while Runtime 1 still had an active request: %v",
+			err,
+		)
+	default:
+		// Expected.
+	}
+
+	// New requests must use Runtime 2 even while Reload is waiting
+	// for requests using Runtime 1.
+	resp, err := http.Get("http://" + addr + "/api")
+	if err != nil {
+		t.Fatalf("request through Runtime 2 failed: %v", err)
+	}
+
+	body, readErr := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
+
+	if readErr != nil {
+		t.Fatalf("failed to read Runtime 2 response: %v", readErr)
+	}
+
+	if closeErr != nil {
+		t.Fatalf("failed to close Runtime 2 response: %v", closeErr)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("Runtime 2 status = %d, want 200", resp.StatusCode)
+	}
+
+	if string(body) != "runtime-B" {
+		t.Fatalf("Runtime 2 response = %q, want %q", body, "runtime-B")
+	}
+
+	// Release the original request. It must still complete through
+	// Backend A, despite Runtime 2 now being active.
+	releaseRequestA()
+
+	select {
+	case result := <-firstRequestResult:
+		if result.err != nil {
+			t.Fatalf("request using Runtime 1 failed: %v", result.err)
+		}
+
+		if result.status != http.StatusOK {
+			t.Fatalf("Runtime 1 status = %d, want 200", result.status)
+		}
+
+		if result.body != "runtime-A" {
+			t.Fatalf(
+				"Runtime 1 response = %q, want %q",
+				result.body,
+				"runtime-A",
+			)
+		}
+
+	case <-time.After(3 * time.Second):
+		t.Fatal("request using Runtime 1 did not complete")
+	}
+
+	select {
+	case err := <-reloadResult:
+		if err != nil {
+			t.Fatalf("Reload failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Reload did not complete after Runtime 1 request finished")
+	}
+
+	if err := server.Shutdown(5 * time.Second); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+
+	select {
+	case err := <-startResult:
+		if err != nil {
+			t.Fatalf("Start returned an unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start did not return after shutdown")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+}
+
+func TestServerReload_RacesWithShutdownRetiresBothRuntimes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt1, oldStopStarted, releaseOld := buildRuntimeBlockedOnStop(t, 1)
+
+		rt2, newStopStarted, releaseNew := buildRuntimeBlockedOnStop(t, 2)
+
+		server := NewServer(rt1, testLogger)
+		markServerRunningForTest(server)
+
+		defer releaseOld()
+		defer releaseNew()
+
+		reloadResult := make(chan error, 1)
+
+		go func() {
+			reloadResult <- server.Reload(rt2)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-oldStopStarted:
+			// Runtime 1 retirement has started.
+		default:
+			t.Fatal("Reload did not begin retiring Runtime 1")
+		}
+
+		if got := server.runtime.Load(); got != rt2 {
+			t.Fatal("Runtime 2 was not published")
+		}
+
+		select {
+		case err := <-reloadResult:
+			t.Fatalf(
+				"Reload returned before Runtime 1 retirement: %v",
+				err,
+			)
+		default:
+		}
+
+		shutdownResult := make(chan error, 1)
+
+		go func() {
+			shutdownResult <- server.Shutdown(5 * time.Second)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-newStopStarted:
+			// Runtime 2 retirement has started.
+		default:
+			t.Fatal("Shutdown did not begin retiring Runtime 2")
+		}
+
+		// Release the active runtime FIRST.
+		//
+		// Shutdown must still wait for Runtime 1, whose retirement
+		// is being performed by the concurrent Reload.
+		releaseNew()
+
+		synctest.Wait()
+
+		select {
+		case err := <-shutdownResult:
+			t.Fatalf(
+				"Shutdown returned while Runtime 1 was still retiring: %v",
+				err,
+			)
+		default:
+		}
+
+		select {
+		case err := <-reloadResult:
+			t.Fatalf(
+				"Reload returned before Runtime 1 was released: %v",
+				err,
+			)
+		default:
+		}
+
+		if got := serverState(server.state.Load()); got != serverShuttingDown {
+			t.Fatalf(
+				"server state = %v, want serverShuttingDown",
+				got,
+			)
+		}
+
+		// All outstanding runtime retirements may now finish.
+		releaseOld()
+
+		synctest.Wait()
+
+		select {
+		case err := <-reloadResult:
+			if err != nil {
+				t.Fatalf("Reload failed: %v", err)
+			}
+		default:
+			t.Fatal("Reload did not complete")
+		}
+
+		select {
+		case err := <-shutdownResult:
+			if err != nil {
+				t.Fatalf("Shutdown failed: %v", err)
+			}
+		default:
+			t.Fatal("Shutdown did not complete")
+		}
+
+		if got := serverState(server.state.Load()); got != serverStopped {
+			t.Fatalf("server state = %v, want serverStopped", got)
+		}
+
+		if server.ready.Load() {
+			t.Fatal("server remained ready after shutdown")
+		}
+
+		if got := server.runtime.Load(); got != rt2 {
+			t.Fatal("active runtime pointer changed during shutdown")
+		}
+	})
+}
+
+func TestServerReload_ConcurrentRequestsAndReloads(t *testing.T) {
+	const (
+		requestWorkers    = 12
+		requestsPerWorker = 20
+		reloaderCount     = 3
+		reloadsPerWorker  = 8
+	)
+
+	const expectedRequests = requestWorkers * requestsPerWorker
+
+	backendValues := []string{
+		"backend-A",
+		"backend-B",
+		"backend-C",
+	}
+
+	var backendURLs []string
+
+	for _, value := range backendValues {
+		backend := httptest.NewServer(http.HandlerFunc(func(
+			w http.ResponseWriter,
+			r *http.Request,
+		) {
+			time.Sleep(2 * time.Millisecond)
+			_, _ = io.WriteString(w, value)
+		}))
+
+		backendURLs = append(backendURLs, backend.URL)
+
+		t.Cleanup(backend.Close)
+	}
+
+	// Track the state of every connection accepted by the proxy server.
+	var connStateMu sync.Mutex
+	connStates := make(map[string]http.ConnState)
+	closedConnections := 0
+
+	connStateChanged := make(chan struct{}, 1)
+
+	startDeps := realServerStartDeps()
+
+	startDeps.connState = func(conn net.Conn, state http.ConnState) {
+		key := conn.RemoteAddr().String()
+
+		connStateMu.Lock()
+
+		switch state {
+		case http.StateClosed:
+			delete(connStates, key)
+			closedConnections++
+
+		case http.StateHijacked:
+			delete(connStates, key)
+
+		default:
+			connStates[key] = state
+		}
+
+		connStateMu.Unlock()
+
+		select {
+		case connStateChanged <- struct{}{}:
+		default:
+		}
+	}
+
+	initialRuntime := buildRuntime(t, 1, []string{backendURLs[0]})
+	server := NewServer(initialRuntime, testLogger)
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.start("127.0.0.1:0", startDeps)
+	}()
+
+	addr, err := server.WaitStarted()
+	if err != nil {
+		t.Fatalf("server failed to start: %v", err)
+	}
+
+	if addr == "" {
+		t.Fatal("server started with an empty address")
+	}
+
+	t.Cleanup(func() {
+		_ = server.Shutdown(5 * time.Second)
+	})
+
+	// DisableKeepAlives ensures each request uses a connection that
+	// is closed after its response, rather than leaving idle connections.
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+	}
+
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Second,
+	}
+
+	t.Cleanup(func() {
+		client.CloseIdleConnections()
+	})
+
+	// Prepare distinct runtimes for every reload operation.
+	reloadJobs := make([][]*runtime.Runtime, reloaderCount)
+
+	var generation uint64 = 2
+
+	for reloader := range reloaderCount {
+		for i := range reloadsPerWorker {
+			backendIndex := (reloader*reloadsPerWorker + i) % len(backendURLs)
+
+			rt := buildRuntime(
+				t,
+				generation,
+				[]string{backendURLs[backendIndex]},
+			)
+
+			reloadJobs[reloader] = append(reloadJobs[reloader], rt)
+			generation++
+		}
+	}
+
+	startGate := make(chan struct{})
+
+	failures := make(chan error,
+		expectedRequests+reloaderCount,
+	)
+
+	var requestWG sync.WaitGroup
+
+	for worker := range requestWorkers {
+		requestWG.Add(1)
+
+		go func(worker int) {
+			defer requestWG.Done()
+
+			<-startGate
+
+			for request := range requestsPerWorker {
+				resp, err := client.Get("http://" + addr + "/api")
+				if err != nil {
+					failures <- fmt.Errorf(
+						"worker %d request %d: HTTP request failed: %w",
+						worker,
+						request,
+						err,
+					)
+					continue
+				}
+
+				body, readErr := io.ReadAll(resp.Body)
+				closeErr := resp.Body.Close()
+
+				if readErr != nil {
+					failures <- fmt.Errorf(
+						"worker %d request %d: failed to read response: %w",
+						worker,
+						request,
+						readErr,
+					)
+					continue
+				}
+
+				if closeErr != nil {
+					failures <- fmt.Errorf(
+						"worker %d request %d: failed to close response: %w",
+						worker,
+						request,
+						closeErr,
+					)
+					continue
+				}
+
+				if resp.StatusCode != http.StatusOK {
+					failures <- fmt.Errorf(
+						"worker %d request %d: status = %d, want 200",
+						worker,
+						request,
+						resp.StatusCode,
+					)
+					continue
+				}
+
+				validResponse := false
+
+				for _, expected := range backendValues {
+					if string(body) == expected {
+						validResponse = true
+						break
+					}
+				}
+
+				if !validResponse {
+					failures <- fmt.Errorf(
+						"worker %d request %d: unexpected response %q",
+						worker,
+						request,
+						string(body),
+					)
+				}
+			}
+		}(worker)
+	}
+
+	reloadResults := make(chan error, reloaderCount)
+
+	for reloader := range reloaderCount {
+		go func(reloader int) {
+			<-startGate
+
+			for _, rt := range reloadJobs[reloader] {
+				if err := server.Reload(rt); err != nil {
+					reloadResults <- fmt.Errorf(
+						"reloader %d failed to install generation %d: %w",
+						reloader,
+						rt.Generation,
+						err,
+					)
+					return
+				}
+			}
+
+			reloadResults <- nil
+		}(reloader)
+	}
+
+	// Release all request and reload workers simultaneously.
+	close(startGate)
+
+	for range reloaderCount {
+		select {
+		case err := <-reloadResults:
+			if err != nil {
+				failures <- err
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for concurrent reloads")
+		}
+	}
+
+	requestsDone := make(chan struct{})
+
+	go func() {
+		requestWG.Wait()
+		close(requestsDone)
+	}()
+
+	select {
+	case <-requestsDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for concurrent requests")
+	}
+
+	close(failures)
+
+	var failureCount int
+
+	for err := range failures {
+		failureCount++
+		t.Error(err)
+	}
+
+	if failureCount > 0 {
+		t.Fatalf("observed %d failures during concurrent requests and reloads", failureCount)
+	}
+
+	// Ensure all 240 server-side connections have actually closed.
+	// Client-side response completion alone is insufficient.
+	connectionDeadline := time.NewTimer(5 * time.Second)
+	defer connectionDeadline.Stop()
+
+	for {
+		connStateMu.Lock()
+
+		closed := closedConnections
+		remaining := len(connStates)
+
+		currentStates := make(map[string]http.ConnState, remaining)
+		for key, state := range connStates {
+			currentStates[key] = state
+		}
+
+		connStateMu.Unlock()
+
+		if closed == expectedRequests && remaining == 0 {
+			break
+		}
+
+		select {
+		case <-connStateChanged:
+			// A server-side connection changed state. Check again.
+
+		case <-connectionDeadline.C:
+			t.Fatalf(
+				"server connections did not become quiescent: closed=%d/%d, remaining=%d, states=%v",
+				closed,
+				expectedRequests,
+				remaining,
+				currentStates,
+			)
+		}
+	}
+
+	t.Logf(
+		"all %d server-side connections reached StateClosed",
+		expectedRequests,
+	)
+
+	// The active runtime must remain valid after all reloads.
+	activeRuntime := server.runtime.Load()
+
+	if activeRuntime == nil {
+		t.Fatal("active runtime is nil after concurrent reloads")
+	}
+
+	if activeRuntime.Generation == 0 {
+		t.Fatal("active runtime has an invalid generation")
+	}
+
+	// Measure the real graceful shutdown operation.
+	gracefulCalls := 0
+
+	shutdownDeps := serverShutdownDeps{
+		gracefulShutdown: func(
+			srv *http.Server,
+			ctx context.Context,
+		) error {
+			gracefulCalls++
+
+			started := time.Now()
+			err := srv.Shutdown(ctx)
+
+			t.Logf(
+				"graceful shutdown attempt %d: duration=%v error=%v",
+				gracefulCalls,
+				time.Since(started),
+				err,
+			)
+
+			return err
+		},
+
+		close: func(srv *http.Server) error {
+			t.Fatal("forced Close should not be necessary after all connections closed")
+			return nil
+		},
+	}
+
+	shutdownStarted := time.Now()
+
+	if err := server.shutdown(5*time.Second, shutdownDeps); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+
+	t.Logf("total graceful shutdown duration: %v", time.Since(shutdownStarted))
+
+	if gracefulCalls != 1 {
+		t.Fatalf("graceful shutdown calls = %d, want exactly 1", gracefulCalls)
+	}
+
+	select {
+	case err := <-startResult:
+		if err != nil {
+			t.Fatalf("Start returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start did not return after shutdown")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+
+	if server.ready.Load() {
+		t.Fatal("server remained ready after shutdown")
+	}
+}
+
+func TestServerReload_RequestWaitingForRuntimeLockUsesNewRuntime(t *testing.T) {
+	backendA := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
+		_, _ = io.WriteString(w, "runtime-A")
+	}))
+	defer backendA.Close()
+
+	backendB := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
+		_, _ = io.WriteString(w, "runtime-B")
+	}))
+	defer backendB.Close()
+
+	// Runtime 1 has a worker that keeps Stop() blocked.
+	// This lets us observe the period after the runtime swap
+	// but before the old runtime has finished retiring.
+	backendAInstance, err := upstream.NewBackend(backendA.URL, false)
+	if err != nil {
+		t.Fatalf("failed to create Backend A: %v", err)
+	}
+
+	routerA := routing.NewRouter()
+	routerA.AddRoute(
+		"/api",
+		service.NewService([]*upstream.Backend{backendAInstance}),
+	)
+
+	oldStopStarted := make(chan struct{})
+	var stopStartedOnce sync.Once
+
+	rt1 := runtime.NewRuntime(
+		1,
+		"",
+		routerA,
+		nil,
+		false,
+		func() {
+			stopStartedOnce.Do(func() {
+				close(oldStopStarted)
+			})
+		},
+	)
+
+	rt1.AddWorker()
+
+	var releaseOldOnce sync.Once
+	releaseOld := func() {
+		releaseOldOnce.Do(rt1.DoneWorker)
+	}
+	t.Cleanup(releaseOld)
+
+	rt2 := buildRuntime(t, 2, []string{backendB.URL})
+
+	server := NewServer(rt1, testLogger)
+
+	// Observe when the HTTP server accepts the request connection.
+	requestAccepted := make(chan struct{}, 1)
+
+	startDeps := realServerStartDeps()
+	startDeps.connState = func(conn net.Conn, state http.ConnState) {
+		if state == http.StateActive {
+			select {
+			case requestAccepted <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.start("127.0.0.1:0", startDeps)
+	}()
+
+	addr, err := server.WaitStarted()
+	if err != nil {
+		t.Fatalf("server failed to start: %v", err)
+	}
+
+	if addr == "" {
+		t.Fatal("server started with an empty address")
+	}
+
+	// Register cleanup before acquiring runtimeMu.
+	// The lock-release cleanup below will therefore run first.
+	t.Cleanup(func() {
+		if got := serverState(server.state.Load()); got != serverStopped {
+			_ = server.Shutdown(5 * time.Second)
+		}
+	})
+
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	// Hold a read lock so that the Reload writer cannot proceed.
+	server.runtimeMu.RLock()
+
+	lockHeld := true
+
+	t.Cleanup(func() {
+		if lockHeld {
+			server.runtimeMu.RUnlock()
+		}
+	})
+
+	// Start Reload. It will wait for our read lock to be released.
+	reloadResult := make(chan error, 1)
+	reloadStarted := make(chan struct{})
+
+	go func() {
+		close(reloadStarted)
+		reloadResult <- server.Reload(rt2)
+	}()
+
+	select {
+	case <-reloadStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reload goroutine did not start")
+	}
+
+	// Detect that Reload is actually waiting for the write lock.
+	//
+	// TryRLock succeeds while only readers hold the lock.
+	// Once a writer is waiting, TryRLock fails.
+	writerWaiting := false
+	deadline := time.Now().Add(2 * time.Second)
+
+	for time.Now().Before(deadline) {
+		if !server.runtimeMu.TryRLock() {
+			writerWaiting = true
+			break
+		}
+
+		server.runtimeMu.RUnlock()
+		time.Sleep(100 * time.Microsecond)
+	}
+
+	if !writerWaiting {
+		t.Fatal("Reload did not queue for the runtime write lock")
+	}
+
+	// Send a request while Reload is waiting for the write lock.
+	//
+	// The HTTP server will accept the connection, but the request
+	// handler cannot acquire runtimeMu.RLock() while the writer
+	// is waiting.
+	type response struct {
+		status int
+		body   string
+		err    error
+	}
+
+	requestResult := make(chan response, 1)
+
+	go func() {
+		resp, err := client.Get("http://" + addr + "/api")
+		if err != nil {
+			requestResult <- response{err: err}
+			return
+		}
+
+		body, readErr := io.ReadAll(resp.Body)
+		closeErr := resp.Body.Close()
+
+		if readErr != nil {
+			requestResult <- response{err: readErr}
+			return
+		}
+
+		if closeErr != nil {
+			requestResult <- response{err: closeErr}
+			return
+		}
+
+		requestResult <- response{
+			status: resp.StatusCode,
+			body:   string(body),
+		}
+	}()
+
+	// Wait until the server has accepted the request connection.
+	select {
+	case <-requestAccepted:
+		// The request is active. Its handler must acquire runtimeMu
+		// before it can load and acquire a runtime.
+	case <-time.After(3 * time.Second):
+		t.Fatal("HTTP server did not accept the request")
+	}
+
+	// Release our read lock. Reload is already waiting as a writer,
+	// so it must acquire the lock before the request's new reader.
+	server.runtimeMu.RUnlock()
+	lockHeld = false
+
+	// Wait until Reload has installed Runtime 2 and started retiring
+	// Runtime 1.
+	select {
+	case <-oldStopStarted:
+		// Expected.
+	case <-time.After(3 * time.Second):
+		t.Fatal("Reload did not begin retiring Runtime 1")
+	}
+
+	// Runtime 2 must now be active.
+	if got := server.runtime.Load(); got != rt2 {
+		t.Fatal("Runtime 2 was not installed")
+	}
+
+	// The request must use Runtime 2, not the retired Runtime 1.
+	select {
+	case got := <-requestResult:
+		if got.err != nil {
+			t.Fatalf("request failed: %v", got.err)
+		}
+
+		if got.status != http.StatusOK {
+			t.Fatalf("request status = %d, want 200", got.status)
+		}
+
+		if got.body != "runtime-B" {
+			t.Fatalf(
+				"request body = %q, want %q",
+				got.body,
+				"runtime-B",
+			)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not complete after runtime replacement")
+	}
+
+	// Reload must still be blocked because Runtime 1 has an
+	// outstanding worker.
+	select {
+	case err := <-reloadResult:
+		t.Fatalf(
+			"Reload returned before Runtime 1 stopped: %v",
+			err,
+		)
+	default:
+		// Expected.
+	}
+
+	// Release the old runtime worker.
+	releaseOld()
+
+	select {
+	case err := <-reloadResult:
+		if err != nil {
+			t.Fatalf("Reload failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Reload did not complete after Runtime 1 was released")
+	}
+
+	// The new runtime must remain active.
+	if got := server.runtime.Load(); got != rt2 {
+		t.Fatal("Runtime 2 was unexpectedly replaced")
+	}
+
+	if err := server.Shutdown(5 * time.Second); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+
+	select {
+	case err := <-startResult:
+		if err != nil {
+			t.Fatalf("Start returned unexpected error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start did not return after shutdown")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+}
+
+func TestServerShutdown_RequestWaitingForRuntimeLockIsDrained(t *testing.T) {
+	requestStarted := make(chan struct{})
+	releaseBackend := make(chan struct{})
+
+	var requestStartedOnce sync.Once
+	var releaseBackendOnce sync.Once
+
+	releaseRequest := func() {
+		releaseBackendOnce.Do(func() {
+			close(releaseBackend)
+		})
+	}
+
+	backend := httptest.NewServer(http.HandlerFunc(func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
+		requestStartedOnce.Do(func() {
+			close(requestStarted)
+		})
+
+		select {
+		case <-releaseBackend:
+			_, _ = io.WriteString(w, "completed")
+		case <-r.Context().Done():
+			return
+		}
+	}))
+
+	// Cleanup executes in LIFO order. Release blocked backend
+	// requests before attempting to close the backend server.
+	t.Cleanup(backend.Close)
+	t.Cleanup(releaseRequest)
+
+	rt := buildRuntime(t, 1, []string{backend.URL})
+	server := NewServer(rt, testLogger)
+
+	// Ensure the proxy server is shut down even if an assertion
+	// fails before the normal shutdown sequence completes.
+	t.Cleanup(func() {
+		releaseRequest()
+		_ = server.Shutdown(5 * time.Second)
+	})
+
+	// Observe when the HTTP server marks a connection as active.
+	requestAccepted := make(chan struct{}, 1)
+
+	startDeps := realServerStartDeps()
+	startDeps.connState = func(conn net.Conn, state http.ConnState) {
+		if state == http.StateActive {
+			select {
+			case requestAccepted <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	startResult := make(chan error, 1)
+
+	go func() {
+		startResult <- server.start("127.0.0.1:0", startDeps)
+	}()
+
+	// Bound the startup wait so a startup regression cannot
+	// indefinitely block the test's normal execution.
+	select {
+	case <-server.startDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server startup did not complete")
+	}
+
+	addr, err := server.WaitStarted()
+	if err != nil {
+		t.Fatalf("server failed to start: %v", err)
+	}
+
+	if addr == "" {
+		t.Fatal("server started with an empty address")
+	}
+
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+		},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+
+	// Hold a read lock to prevent Shutdown from acquiring
+	// the lifecycle write lock.
+	server.runtimeMu.RLock()
+
+	lockHeld := true
+
+	// Registered after server shutdown cleanup, so this executes
+	// first if the test fails while holding runtimeMu.
+	t.Cleanup(func() {
+		if lockHeld {
+			server.runtimeMu.RUnlock()
+		}
+	})
+
+	// Start Shutdown. It must wait for our read lock.
+	shutdownResult := make(chan error, 1)
+
+	go func() {
+		shutdownResult <- server.Shutdown(5 * time.Second)
+	}()
+
+	// Wait until Shutdown is queued as a writer.
+	//
+	// Because this test holds a read lock, TryRLock failing means
+	// a writer is pending. Once a writer is pending, new readers
+	// cannot acquire the RWMutex ahead of it.
+	writerWaiting := false
+	deadline := time.Now().Add(2 * time.Second)
+
+	for time.Now().Before(deadline) {
+		if !server.runtimeMu.TryRLock() {
+			writerWaiting = true
+			break
+		}
+
+		server.runtimeMu.RUnlock()
+		time.Sleep(100 * time.Microsecond)
+	}
+
+	if !writerWaiting {
+		t.Fatal("Shutdown did not queue for runtimeMu write lock")
+	}
+
+	// Start a request while Shutdown is waiting for the write lock.
+	type requestOutcome struct {
+		status int
+		body   string
+		err    error
+	}
+
+	requestResult := make(chan requestOutcome, 1)
+
+	go func() {
+		resp, err := client.Get("http://" + addr + "/api")
+		if err != nil {
+			requestResult <- requestOutcome{err: err}
+			return
+		}
+
+		body, readErr := io.ReadAll(resp.Body)
+		closeErr := resp.Body.Close()
+
+		if readErr != nil {
+			requestResult <- requestOutcome{err: readErr}
+			return
+		}
+
+		if closeErr != nil {
+			requestResult <- requestOutcome{err: closeErr}
+			return
+		}
+
+		requestResult <- requestOutcome{
+			status: resp.StatusCode,
+			body:   string(body),
+		}
+	}()
+
+	// Wait until the HTTP server marks the request connection
+	// as active. The handler cannot acquire runtimeMu ahead
+	// of the pending Shutdown writer.
+	select {
+	case <-requestAccepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("HTTP server did not accept the request")
+	}
+
+	// Release our read lock. The queued Shutdown writer must
+	// acquire the lock before the request handler can acquire
+	// its read lock.
+	server.runtimeMu.RUnlock()
+	lockHeld = false
+
+	// Verify Shutdown has won the lifecycle transition.
+	waitForServerState(t, server, serverShuttingDown)
+
+	// The accepted request must still be allowed to execute.
+	// Shutdown should drain it rather than retire its runtime
+	// before request processing completes.
+	select {
+	case <-requestStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not reach the backend during shutdown")
+	}
+
+	// Shutdown must not complete while the backend request
+	// remains blocked.
+	select {
+	case err := <-shutdownResult:
+		t.Fatalf(
+			"Shutdown returned while the request was still blocked: %v",
+			err,
+		)
+	default:
+	}
+
+	// Allow the backend request to finish.
+	releaseRequest()
+
+	select {
+	case result := <-requestResult:
+		if result.err != nil {
+			t.Fatalf("request failed: %v", result.err)
+		}
+
+		if result.status != http.StatusOK {
+			t.Fatalf(
+				"request status = %d, want %d",
+				result.status,
+				http.StatusOK,
+			)
+		}
+
+		if result.body != "completed" {
+			t.Fatalf(
+				"request body = %q, want %q",
+				result.body,
+				"completed",
+			)
+		}
+
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not finish after backend was released")
+	}
+
+	// Shutdown can now retire the runtime and finish.
+	select {
+	case err := <-shutdownResult:
+		if err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+
+	case <-time.After(3 * time.Second):
+		t.Fatal("Shutdown did not complete after request finished")
+	}
+
+	// Verify that the serving goroutine also terminates.
+	select {
+	case err := <-startResult:
+		if err != nil {
+			t.Fatalf("Start returned unexpected error: %v", err)
+		}
+
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start did not return after shutdown")
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+
+	if server.ready.Load() {
+		t.Fatal("server remained ready after shutdown")
+	}
+}
+
+func TestServerHandler_AfterShutdownRejectsRequests(t *testing.T) {
+	var backendRequests atomic.Int64
+
+	backend := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			backendRequests.Add(1)
+			_, _ = io.WriteString(w, "backend response")
+		},
+	))
+	defer backend.Close()
+
+	rt := buildRuntime(t, 1, []string{backend.URL})
+	server := NewServer(rt, testLogger)
+
+	handler := server.Handler()
+
+	// Direct handler usage must remain supported before Start.
+	beforeReq := httptest.NewRequest(
+		http.MethodGet,
+		"/api",
+		nil,
+	)
+	beforeRec := httptest.NewRecorder()
+
+	handler.ServeHTTP(beforeRec, beforeReq)
+
+	if beforeRec.Code != http.StatusOK {
+		t.Fatalf(
+			"request before shutdown returned %d, want %d",
+			beforeRec.Code,
+			http.StatusOK,
+		)
+	}
+
+	if got := backendRequests.Load(); got != 1 {
+		t.Fatalf("backend requests = %d, want 1", got)
+	}
+
+	// Retire the runtime without starting a network listener.
+	if err := server.Shutdown(5 * time.Second); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+
+	// Even a previously obtained handler must reject new requests.
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"/api",
+			nil,
+		)
+		rec := httptest.NewRecorder()
+
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf(
+				"request %d after shutdown returned %d, want %d",
+				i,
+				rec.Code,
+				http.StatusServiceUnavailable,
+			)
+		}
+	}
+
+	if got := backendRequests.Load(); got != 1 {
+		t.Fatalf(
+			"retired runtime forwarded requests: backend requests = %d, want 1",
+			got,
+		)
+	}
+
+	if got := serverState(server.state.Load()); got != serverStopped {
+		t.Fatalf("server state = %v, want serverStopped", got)
+	}
+}
+
+func TestServerShutdown_ClosesAdmissionBeforeRuntimeStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, stopStarted, releaseWorker := buildRuntimeBlockedOnStop(t, 1)
+
+		server := NewServer(rt, testLogger)
+
+		defer releaseWorker()
+
+		shutdownResult := make(chan error, 1)
+
+		go func() {
+			shutdownResult <- server.Shutdown(5 * time.Second)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-stopStarted:
+			// Runtime retirement has started.
+		default:
+			t.Fatal("runtime retirement did not begin")
+		}
+
+		server.runtimeMu.RLock()
+		admissionClosed := server.admissionClosed
+		server.runtimeMu.RUnlock()
+
+		if !admissionClosed {
+			t.Fatal("request admission remained open during runtime retirement")
+		}
+
+		select {
+		case err := <-shutdownResult:
+			t.Fatalf(
+				"Shutdown returned before worker completion: %v",
+				err,
+			)
+		default:
+		}
+
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"/api",
+			nil,
+		)
+		rec := httptest.NewRecorder()
+
+		server.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf(
+				"request during runtime retirement returned %d, want %d",
+				rec.Code,
+				http.StatusServiceUnavailable,
+			)
+		}
+
+		releaseWorker()
+
+		synctest.Wait()
+
+		select {
+		case err := <-shutdownResult:
+			if err != nil {
+				t.Fatalf("Shutdown failed: %v", err)
+			}
+		default:
+			t.Fatal("Shutdown did not complete after worker release")
+		}
+
+		if got := serverState(server.state.Load()); got != serverStopped {
+			t.Fatalf("server state = %v, want serverStopped", got)
+		}
+	})
+}
+
+func TestServerShutdown_WaitsForMultipleRetiringRuntimes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt1, stop1, release1 := buildRuntimeBlockedOnStop(t, 1)
+
+		rt2, stop2, release2 := buildRuntimeBlockedOnStop(t, 2)
+
+		rt3, stop3, release3 := buildRuntimeBlockedOnStop(t, 3)
+
+		defer release1()
+		defer release2()
+		defer release3()
+
+		server := NewServer(rt1, testLogger)
+		markServerRunningForTest(server)
+
+		reload1Result := make(chan error, 1)
+		reload2Result := make(chan error, 1)
+		shutdownResult := make(chan error, 1)
+
+		// Publish Runtime 2 and block retirement of Runtime 1.
+		go func() {
+			reload1Result <- server.Reload(rt2)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-stop1:
+		default:
+			t.Fatal("Runtime 1 retirement did not begin")
+		}
+
+		if got := server.runtime.Load(); got != rt2 {
+			t.Fatal("Runtime 2 was not published")
+		}
+
+		// Publish Runtime 3 while Runtime 1 is still retiring.
+		go func() {
+			reload2Result <- server.Reload(rt3)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-stop2:
+		default:
+			t.Fatal("Runtime 2 retirement did not begin")
+		}
+
+		if got := server.runtime.Load(); got != rt3 {
+			t.Fatal("Runtime 3 was not published")
+		}
+
+		// Shutdown must retire Runtime 3 and join both previous
+		// retirement operations.
+		go func() {
+			shutdownResult <- server.Shutdown(5 * time.Second)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-stop3:
+		default:
+			t.Fatal("Runtime 3 retirement did not begin")
+		}
+
+		assertShutdownBlocked := func(stage string) {
+			t.Helper()
+
+			select {
+			case err := <-shutdownResult:
+				t.Fatalf(
+					"Shutdown returned prematurely at %s: %v",
+					stage,
+					err,
+				)
+			default:
+			}
+
+			if got := serverState(server.state.Load()); got != serverShuttingDown {
+				t.Fatalf(
+					"server state at %s = %v, want serverShuttingDown",
+					stage,
+					got,
+				)
+			}
+		}
+
+		assertShutdownBlocked("all runtimes blocked")
+
+		// Retire the active runtime first.
+		release3()
+		synctest.Wait()
+
+		assertShutdownBlocked("Runtime 3 retired")
+
+		// Retire Runtime 2, leaving Runtime 1 outstanding.
+		release2()
+		synctest.Wait()
+
+		select {
+		case err := <-reload2Result:
+			if err != nil {
+				t.Fatalf("second Reload failed: %v", err)
+			}
+		default:
+			t.Fatal("second Reload did not complete")
+		}
+
+		assertShutdownBlocked("Runtimes 2 and 3 retired")
+
+		select {
+		case err := <-reload1Result:
+			t.Fatalf(
+				"first Reload returned before Runtime 1 retirement: %v",
+				err,
+			)
+		default:
+		}
+
+		// Complete the final outstanding retirement.
+		release1()
+		synctest.Wait()
+
+		select {
+		case err := <-reload1Result:
+			if err != nil {
+				t.Fatalf("first Reload failed: %v", err)
+			}
+		default:
+			t.Fatal("first Reload did not complete")
+		}
+
+		select {
+		case err := <-shutdownResult:
+			if err != nil {
+				t.Fatalf("Shutdown failed: %v", err)
+			}
+		default:
+			t.Fatal("Shutdown did not complete after all retirements")
+		}
+
+		if got := serverState(server.state.Load()); got != serverStopped {
+			t.Fatalf("server state = %v, want serverStopped", got)
+		}
+
+		if server.ready.Load() {
+			t.Fatal("server remained ready after shutdown")
+		}
+
+		if got := server.runtime.Load(); got != rt3 {
+			t.Fatal("active runtime pointer changed during shutdown")
+		}
+	})
+}
+
+func TestServerReload_RejectsNilRuntime(t *testing.T) {
+	rt, stopStarted, releaseWorker := buildRuntimeBlockedOnStop(t, 1)
+
+	server := NewServer(rt, testLogger)
+	markServerRunningForTest(server)
+
+	t.Cleanup(func() {
+		releaseWorker()
+		_ = server.Shutdown(5 * time.Second)
+	})
+
+	err := server.Reload(nil)
+
+	if !errors.Is(err, ErrNilRuntime) {
+		t.Fatalf("Reload(nil) error = %v, want %v", err, ErrNilRuntime)
+	}
+
+	if got := server.runtime.Load(); got != rt {
+		t.Fatal("nil reload changed the active runtime")
+	}
+
+	select {
+	case <-stopStarted:
+		t.Fatal("nil reload initiated retirement of the active runtime")
+	default:
+	}
+
+	if got := serverState(server.state.Load()); got != serverRunning {
+		t.Fatalf("server state = %v, want serverRunning", got)
+	}
+
+	if !server.ready.Load() {
+		t.Fatal("rejected reload changed server readiness")
+	}
+}
+
+func TestServerReload_RejectsCurrentRuntime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, stopStarted, releaseWorker := buildRuntimeBlockedOnStop(t, 1)
+
+		server := NewServer(rt, testLogger)
+		markServerRunningForTest(server)
+
+		defer func() {
+			releaseWorker()
+			_ = server.Shutdown(5 * time.Second)
+		}()
+
+		reloadResult := make(chan error, 1)
+
+		go func() {
+			reloadResult <- server.Reload(rt)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case err := <-reloadResult:
+			if !errors.Is(err, ErrRuntimeAlreadyActive) {
+				t.Fatalf(
+					"Reload(active runtime) error = %v, want %v",
+					err,
+					ErrRuntimeAlreadyActive,
+				)
+			}
+		default:
+			t.Fatal("Reload blocked instead of rejecting the active runtime")
+		}
+
+		if got := server.runtime.Load(); got != rt {
+			t.Fatal("rejected reload changed the active runtime")
+		}
+
+		select {
+		case <-stopStarted:
+			t.Fatal("rejected reload initiated active runtime retirement")
+		default:
+		}
+
+		if got := serverState(server.state.Load()); got != serverRunning {
+			t.Fatalf("server state = %v, want serverRunning", got)
+		}
+
+		if !server.ready.Load() {
+			t.Fatal("rejected reload changed server readiness")
+		}
+	})
 }

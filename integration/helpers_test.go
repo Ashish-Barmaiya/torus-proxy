@@ -204,7 +204,10 @@ func startProxy(
 		}
 	}()
 
-	addr := server.WaitStarted()
+	addr, err := server.WaitStarted()
+	if err != nil {
+		t.Fatalf("server failed to start: %v", err)
+	}
 
 	baseURL := "http://" + addr
 
