@@ -194,7 +194,16 @@ func startProxy(
 		t.Fatalf("build runtime: %v", err)
 	}
 
-	server := proxy.NewServer(rt, logger)
+	// Transfer exclusive runtime ownership to the server.
+	server, err := proxy.NewServer(rt, logger)
+	if err != nil {
+		if discardErr := rt.Discard(); discardErr != nil {
+			t.Errorf("discard initial runtime: %v", discardErr)
+		}
+
+		t.Fatalf("create proxy server: %v", err)
+	}
+
 	manager.SetServer(server)
 
 	go func() {

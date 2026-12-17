@@ -62,8 +62,27 @@ func main() {
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Start proxy
-	server := proxy.NewServer(rt, logger)
+	// Create the proxy and transfer initial runtime ownership.
+	server, err := proxy.NewServer(rt, logger)
+	if err != nil {
+		logger.Error(
+			"failed to create proxy server",
+			"error", err,
+		)
+
+		// Dispose of the runtime only if it remains unclaimed.
+		if discardErr := rt.Discard(); discardErr != nil {
+			logger.Error(
+				"failed to discard initial runtime",
+				"error", discardErr,
+			)
+		}
+
+		cancel()
+		shutdownTracing()
+		os.Exit(1)
+	}
+
 	manager.SetServer(server)
 
 	go func() {
@@ -93,10 +112,14 @@ func main() {
 	}()
 
 	// This ctx is cancelled on SIGINT or SIGTERM
-	signalCtx, stop := signal.NotifyContext(rootCtx, syscall.SIGINT, syscall.SIGTERM)
+	signalCtx, stop := signal.NotifyContext(
+		rootCtx,
+		syscall.SIGINT,
+		syscall.SIGTERM,
+	)
 	defer stop()
 
-	<-signalCtx.Done() // Wait for shutdown signal
+	<-signalCtx.Done()
 	logger.Info("received shutdown signal", "signal", signalCtx.Err())
 
 	// Cancel root ctx

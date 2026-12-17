@@ -36,8 +36,12 @@ type Runtime struct {
 	// The resource registry must not be modified after publication.
 	ownedResources []IdleConnectionCloser
 
-	// Serializes retirement and ensures that concurrent Stop callers
-	// wait for the same retirement operation to complete.
+	// Tracks the irreversible publication and retirement lifecycle.
+	// The zero value represents a freshly constructed runtime.
+	state atomic.Uint32
+
+	// Serializes resource finalization and ensures that concurrent
+	// authorized cleanup callers wait for the same operation.
 	stopOnce sync.Once
 }
 
@@ -48,7 +52,9 @@ type Runtime struct {
 // registered more than once, or contain nil values.
 //
 // The caller must ensure that the runtime is fully constructed
-// before publishing it.
+// before claiming or publishing it.
+//
+// A Runtime must not be copied after construction.
 func NewRuntime(
 	generation uint64,
 	addr string,
@@ -88,18 +94,19 @@ func (r *Runtime) DoneWorker() {
 	r.workerWG.Done()
 }
 
-// Stop retires the runtime and releases its owned resources.
+// finalize cancels runtime workers, drains registered requests and
+// workers, and releases all owned resources.
 //
-// Before calling Stop, the owner must prevent new request admission
-// and independent worker registration.
+// The authorized caller must prevent new request admission and
+// independent worker registration before invoking finalize.
 //
 // Existing workers may transfer their registration to replacement
 // workers, provided the worker count cannot reach zero during
 // that transfer.
 //
-// Concurrent callers wait for the same retirement operation.
 // Cancellation and resource finalization execute exactly once.
-func (r *Runtime) Stop() {
+// Concurrent callers wait for the same finalization operation.
+func (r *Runtime) finalize() {
 	r.stopOnce.Do(func() {
 		if r.cancel != nil {
 			r.cancel()

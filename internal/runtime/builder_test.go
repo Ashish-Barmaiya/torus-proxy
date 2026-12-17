@@ -159,7 +159,13 @@ func TestBuildRuntime_BackendFailureRollsBackResources(
 	)
 
 	if rt != nil {
-		rt.Stop()
+		if discardErr := rt.Discard(); discardErr != nil {
+			t.Errorf(
+				"discard unexpected runtime: %v",
+				discardErr,
+			)
+		}
+
 		t.Fatal("failed construction returned a runtime")
 	}
 
@@ -242,7 +248,13 @@ func TestBuildRuntime_FirstBackendFailureDoesNotActivateWorkers(
 	)
 
 	if rt != nil {
-		rt.Stop()
+		if discardErr := rt.Discard(); discardErr != nil {
+			t.Errorf(
+				"discard unexpected runtime: %v",
+				discardErr,
+			)
+		}
+
 		t.Fatal("failed construction returned a runtime")
 	}
 
@@ -374,7 +386,11 @@ func TestBuildRuntime_ActivatesWorkersAfterGraphConstruction(
 		t.Fatal("successful construction returned nil runtime")
 	}
 
-	t.Cleanup(rt.Stop)
+	t.Cleanup(func() {
+		if err := rt.Discard(); err != nil {
+			t.Errorf("discard runtime: %v", err)
+		}
+	})
 
 	if constructorCalls != expectedBackends {
 		t.Fatalf(
@@ -451,7 +467,11 @@ func TestBuildRuntime_TransfersBackendOwnership(
 		t.Fatal("successful construction returned nil runtime")
 	}
 
-	t.Cleanup(rt.Stop)
+	t.Cleanup(func() {
+		if err := rt.Discard(); err != nil {
+			t.Errorf("discard runtime: %v", err)
+		}
+	})
 
 	if len(transports) != 3 {
 		t.Fatalf(
@@ -463,14 +483,17 @@ func TestBuildRuntime_TransfersBackendOwnership(
 	for i, transport := range transports {
 		if got := transport.closeCalls.Load(); got != 0 {
 			t.Fatalf(
-				"transport %d finalized before retirement",
+				"transport %d finalized before disposal",
 				i,
 			)
 		}
 	}
 
-	rt.Stop()
-	rt.Stop()
+	for i := 0; i < 2; i++ {
+		if err := rt.Discard(); err != nil {
+			t.Fatalf("Discard call %d: %v", i+1, err)
+		}
+	}
 
 	for i, transport := range transports {
 		if got := transport.closeCalls.Load(); got != 1 {
@@ -541,7 +564,11 @@ func TestBuildRuntime_OwnsDedicatedHealthTransport(
 		t.Fatal("successful construction returned nil runtime")
 	}
 
-	t.Cleanup(rt.Stop)
+	t.Cleanup(func() {
+		if err := rt.Discard(); err != nil {
+			t.Errorf("discard runtime: %v", err)
+		}
+	})
 
 	if proberCalls != 3 {
 		t.Fatalf(

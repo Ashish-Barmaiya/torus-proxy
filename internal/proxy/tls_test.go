@@ -48,7 +48,7 @@ func TestTLSIntegration(t *testing.T) {
 	router.AddRoute("/api", svc)
 
 	rt := runtime.NewRuntime(1, "", router, tlsCfg, false, forceCancel)
-	srv := NewServer(rt, testLogger)
+	srv := mustNewServer(t, rt, testLogger)
 
 	// Start torus server on a random port with TLS
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

@@ -28,7 +28,7 @@ func (r *blockingResource) CloseIdleConnections() {
 	<-r.release
 }
 
-func TestRuntimeStop_FinalizesOwnedResources(t *testing.T) {
+func TestRuntimeDiscard_FinalizesOwnedResources(t *testing.T) {
 	var cancelCalls atomic.Int64
 
 	first := &trackingResource{}
@@ -47,7 +47,9 @@ func TestRuntimeStop_FinalizesOwnedResources(t *testing.T) {
 		second,
 	)
 
-	rt.Stop()
+	if err := rt.Discard(); err != nil {
+		t.Fatalf("discard runtime: %v", err)
+	}
 
 	if got := cancelCalls.Load(); got != 1 {
 		t.Fatalf(
@@ -71,7 +73,7 @@ func TestRuntimeStop_FinalizesOwnedResources(t *testing.T) {
 	}
 }
 
-func TestRuntimeStop_RepeatedCallsAreIdempotent(t *testing.T) {
+func TestRuntimeDiscard_RepeatedCallsFinalizeResourcesOnce(t *testing.T) {
 	var cancelCalls atomic.Int64
 
 	resource := &trackingResource{}
@@ -89,7 +91,9 @@ func TestRuntimeStop_RepeatedCallsAreIdempotent(t *testing.T) {
 	)
 
 	for i := 0; i < 10; i++ {
-		rt.Stop()
+		if err := rt.Discard(); err != nil {
+			t.Fatalf("Discard call %d: %v", i+1, err)
+		}
 	}
 
 	if got := cancelCalls.Load(); got != 1 {
@@ -107,10 +111,10 @@ func TestRuntimeStop_RepeatedCallsAreIdempotent(t *testing.T) {
 	}
 }
 
-func TestRuntimeStop_WaitsForRequests(t *testing.T) {
+func TestRuntimeRetire_WaitsForRequests(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cancelled := make(chan struct{})
-		stopDone := make(chan struct{})
+		retireDone := make(chan struct{})
 
 		resource := &trackingResource{}
 
@@ -126,6 +130,11 @@ func TestRuntimeStop_WaitsForRequests(t *testing.T) {
 			resource,
 		)
 
+		owner, err := rt.Claim()
+		if err != nil {
+			t.Fatalf("claim runtime: %v", err)
+		}
+
 		rt.AcquireRequest()
 
 		var releaseOnce sync.Once
@@ -137,8 +146,8 @@ func TestRuntimeStop_WaitsForRequests(t *testing.T) {
 		defer releaseRequest()
 
 		go func() {
-			rt.Stop()
-			close(stopDone)
+			owner.Retire()
+			close(retireDone)
 		}()
 
 		synctest.Wait()
@@ -157,8 +166,8 @@ func TestRuntimeStop_WaitsForRequests(t *testing.T) {
 		}
 
 		select {
-		case <-stopDone:
-			t.Fatal("Stop returned with an active request")
+		case <-retireDone:
+			t.Fatal("Retire returned with an active request")
 		default:
 		}
 
@@ -167,9 +176,9 @@ func TestRuntimeStop_WaitsForRequests(t *testing.T) {
 		synctest.Wait()
 
 		select {
-		case <-stopDone:
+		case <-retireDone:
 		default:
-			t.Fatal("Stop did not return after request completion")
+			t.Fatal("Retire did not return after request completion")
 		}
 
 		if got := resource.closeCalls.Load(); got != 1 {
@@ -181,10 +190,10 @@ func TestRuntimeStop_WaitsForRequests(t *testing.T) {
 	})
 }
 
-func TestRuntimeStop_WaitsForWorkers(t *testing.T) {
+func TestRuntimeRetire_WaitsForWorkers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cancelled := make(chan struct{})
-		stopDone := make(chan struct{})
+		retireDone := make(chan struct{})
 
 		resource := &trackingResource{}
 
@@ -200,6 +209,11 @@ func TestRuntimeStop_WaitsForWorkers(t *testing.T) {
 			resource,
 		)
 
+		owner, err := rt.Claim()
+		if err != nil {
+			t.Fatalf("claim runtime: %v", err)
+		}
+
 		rt.AddWorker()
 
 		var releaseOnce sync.Once
@@ -211,8 +225,8 @@ func TestRuntimeStop_WaitsForWorkers(t *testing.T) {
 		defer releaseWorker()
 
 		go func() {
-			rt.Stop()
-			close(stopDone)
+			owner.Retire()
+			close(retireDone)
 		}()
 
 		synctest.Wait()
@@ -231,8 +245,8 @@ func TestRuntimeStop_WaitsForWorkers(t *testing.T) {
 		}
 
 		select {
-		case <-stopDone:
-			t.Fatal("Stop returned with an active worker")
+		case <-retireDone:
+			t.Fatal("Retire returned with an active worker")
 		default:
 		}
 
@@ -241,9 +255,9 @@ func TestRuntimeStop_WaitsForWorkers(t *testing.T) {
 		synctest.Wait()
 
 		select {
-		case <-stopDone:
+		case <-retireDone:
 		default:
-			t.Fatal("Stop did not return after worker completion")
+			t.Fatal("Retire did not return after worker completion")
 		}
 
 		if got := resource.closeCalls.Load(); got != 1 {
@@ -255,7 +269,7 @@ func TestRuntimeStop_WaitsForWorkers(t *testing.T) {
 	})
 }
 
-func TestRuntimeStop_ConcurrentCallersWaitForRetirement(
+func TestRuntimeRetire_ConcurrentCallersWaitForDraining(
 	t *testing.T,
 ) {
 	const callers = 16
@@ -281,6 +295,11 @@ func TestRuntimeStop_ConcurrentCallersWaitForRetirement(
 		},
 		resource,
 	)
+
+	owner, err := rt.Claim()
+	if err != nil {
+		t.Fatalf("claim runtime: %v", err)
+	}
 
 	rt.AcquireRequest()
 	rt.AddWorker()
@@ -314,14 +333,14 @@ func TestRuntimeStop_ConcurrentCallersWaitForRetirement(
 
 			started <- struct{}{}
 
-			rt.Stop()
+			owner.Retire()
 
 			returned <- struct{}{}
 		}()
 	}
 
-	// Establish the retirement owner before introducing
-	// concurrent Stop callers.
+	// Establish an active retirement operation before
+	// introducing concurrent Retire callers.
 	startCaller()
 
 	select {
@@ -336,7 +355,7 @@ func TestRuntimeStop_ConcurrentCallersWaitForRetirement(
 		startCaller()
 	}
 
-	// Wait until every caller has reached the Stop
+	// Wait until every caller has reached the Retire
 	// invocation boundary.
 	startTimer := time.NewTimer(3 * time.Second)
 	defer startTimer.Stop()
@@ -346,7 +365,7 @@ func TestRuntimeStop_ConcurrentCallersWaitForRetirement(
 		case <-started:
 		case <-startTimer.C:
 			t.Fatalf(
-				"only %d of %d Stop callers started",
+				"only %d of %d Retire callers started",
 				i,
 				callers,
 			)
@@ -362,7 +381,7 @@ func TestRuntimeStop_ConcurrentCallersWaitForRetirement(
 		select {
 		case <-returned:
 			t.Fatalf(
-				"Stop returned prematurely during %s",
+				"Retire returned prematurely during %s",
 				stage,
 			)
 		case <-timer.C:
@@ -404,7 +423,7 @@ func TestRuntimeStop_ConcurrentCallersWaitForRetirement(
 		case <-returned:
 		case <-completionTimer.C:
 			t.Fatalf(
-				"only %d of %d Stop callers completed",
+				"only %d of %d Retire callers completed",
 				i,
 				callers,
 			)
@@ -428,7 +447,7 @@ func TestRuntimeStop_ConcurrentCallersWaitForRetirement(
 	}
 }
 
-func TestRuntimeStop_ConcurrentCallersWaitForFinalization(
+func TestRuntimeRetire_ConcurrentCallersWaitForFinalization(
 	t *testing.T,
 ) {
 	const callers = 16
@@ -455,6 +474,11 @@ func TestRuntimeStop_ConcurrentCallersWaitForFinalization(
 		resource,
 	)
 
+	owner, err := rt.Claim()
+	if err != nil {
+		t.Fatalf("claim runtime: %v", err)
+	}
+
 	var releaseOnce sync.Once
 
 	releaseResource := func() {
@@ -478,14 +502,14 @@ func TestRuntimeStop_ConcurrentCallersWaitForFinalization(
 
 			started <- struct{}{}
 
-			rt.Stop()
+			owner.Retire()
 
 			returned <- struct{}{}
 		}()
 	}
 
-	// Establish the retirement owner and wait until
-	// resource finalization has actually started.
+	// Establish an active retirement operation and wait
+	// until resource finalization has actually started.
 	startCaller()
 
 	select {
@@ -507,14 +531,14 @@ func TestRuntimeStop_ConcurrentCallersWaitForFinalization(
 		case <-started:
 		case <-startTimer.C:
 			t.Fatalf(
-				"only %d of %d Stop callers started",
+				"only %d of %d Retire callers started",
 				i,
 				callers,
 			)
 		}
 	}
 
-	// No Stop caller may return while resource
+	// No Retire caller may return while resource
 	// finalization is still in progress.
 	observationTimer := time.NewTimer(
 		20 * time.Millisecond,
@@ -523,7 +547,7 @@ func TestRuntimeStop_ConcurrentCallersWaitForFinalization(
 
 	select {
 	case <-returned:
-		t.Fatal("Stop returned during resource finalization")
+		t.Fatal("Retire returned during resource finalization")
 	case <-observationTimer.C:
 	}
 
@@ -552,7 +576,7 @@ func TestRuntimeStop_ConcurrentCallersWaitForFinalization(
 		case <-returned:
 		case <-completionTimer.C:
 			t.Fatalf(
-				"only %d of %d Stop callers completed",
+				"only %d of %d Retire callers completed",
 				i,
 				callers,
 			)
@@ -597,7 +621,9 @@ func TestNewRuntime_CopiesOwnedResourceRegistry(t *testing.T) {
 	// Mutating the caller's slice must not modify runtime ownership.
 	resources[0] = replacement
 
-	rt.Stop()
+	if err := rt.Discard(); err != nil {
+		t.Fatalf("discard runtime: %v", err)
+	}
 
 	if got := original.closeCalls.Load(); got != 1 {
 		t.Fatalf(
@@ -614,7 +640,7 @@ func TestNewRuntime_CopiesOwnedResourceRegistry(t *testing.T) {
 	}
 }
 
-func TestRuntimeStop_WithoutOwnedResources(t *testing.T) {
+func TestRuntimeDiscard_WithoutOwnedResources(t *testing.T) {
 	rt := NewRuntime(
 		1,
 		"",
@@ -624,6 +650,9 @@ func TestRuntimeStop_WithoutOwnedResources(t *testing.T) {
 		nil,
 	)
 
-	rt.Stop()
-	rt.Stop()
+	for i := 0; i < 2; i++ {
+		if err := rt.Discard(); err != nil {
+			t.Fatalf("Discard call %d: %v", i+1, err)
+		}
+	}
 }

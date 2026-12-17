@@ -163,6 +163,7 @@ func waitForRetirementConnectionEvent(
 
 type retirementRuntimeResources struct {
 	runtime          *Runtime
+	ownership        *Ownership
 	backendTransport http.RoundTripper
 	healthTransport  http.RoundTripper
 }
@@ -170,6 +171,9 @@ type retirementRuntimeResources struct {
 // buildRetirementTestRuntime uses the real backend constructor
 // and runtime builder, but suppresses periodic worker activation
 // so connection-pool behavior can be controlled explicitly.
+//
+// The returned runtime is claimed, and its ownership capability
+// is retained for authorized retirement.
 func buildRetirementTestRuntime(
 	t *testing.T,
 	targetURL string,
@@ -219,7 +223,19 @@ func buildRetirementTestRuntime(
 		t.Fatal("builder returned nil runtime")
 	}
 
-	t.Cleanup(rt.Stop)
+	ownership, err := rt.Claim()
+	if err != nil {
+		if discardErr := rt.Discard(); discardErr != nil {
+			t.Errorf(
+				"discard unclaimed runtime: %v",
+				discardErr,
+			)
+		}
+
+		t.Fatalf("claim runtime: %v", err)
+	}
+
+	t.Cleanup(ownership.Retire)
 
 	if healthTransport == nil {
 		t.Fatal("runtime has no dedicated health transport")
@@ -242,12 +258,13 @@ func buildRetirementTestRuntime(
 
 	return retirementRuntimeResources{
 		runtime:          rt,
+		ownership:        ownership,
 		backendTransport: backend.Proxy.Transport,
 		healthTransport:  healthTransport,
 	}
 }
 
-func TestRuntimeStop_ClosesOwnedConnectionsAndPreservesOtherRuntime(
+func TestRuntimeRetire_ClosesOwnedConnectionsAndPreservesOtherRuntime(
 	t *testing.T,
 ) {
 	events := make(chan retirementConnectionEvent, 64)
@@ -390,7 +407,7 @@ func TestRuntimeStop_ClosesOwnedConnectionsAndPreservesOtherRuntime(
 
 	// Retire the first runtime. Both of its connection
 	// pools must release their idle connections.
-	first.runtime.Stop()
+	first.ownership.Retire()
 
 	assertClosedConnections(
 		pools[0].serverConn,
@@ -437,11 +454,11 @@ func TestRuntimeStop_ClosesOwnedConnectionsAndPreservesOtherRuntime(
 	}
 
 	// Repeated retirement must remain safe.
-	first.runtime.Stop()
+	first.ownership.Retire()
 
 	// The second runtime must independently release
 	// both of its own connections.
-	second.runtime.Stop()
+	second.ownership.Retire()
 
 	assertClosedConnections(
 		pools[2].serverConn,
@@ -449,7 +466,7 @@ func TestRuntimeStop_ClosesOwnedConnectionsAndPreservesOtherRuntime(
 	)
 }
 
-func TestRuntimeStop_CancelsActiveHealthProbe(
+func TestRuntimeRetire_CancelsActiveHealthProbe(
 	t *testing.T,
 ) {
 	probeStarted := make(chan struct{})
@@ -492,7 +509,10 @@ func TestRuntimeStop_CancelsActiveHealthProbe(
 	)
 
 	t.Cleanup(server.Close)
-	t.Cleanup(release)
+
+	// Ensure the handler is released even if construction,
+	// ownership acquisition or a later assertion fails.
+	defer release()
 
 	cfg := newRetirementTestConfig(server.URL)
 
@@ -548,7 +568,21 @@ func TestRuntimeStop_CancelsActiveHealthProbe(
 		t.Fatal("builder returned nil runtime")
 	}
 
-	t.Cleanup(rt.Stop)
+	ownership, err := rt.Claim()
+	if err != nil {
+		release()
+
+		if discardErr := rt.Discard(); discardErr != nil {
+			t.Errorf(
+				"discard unclaimed runtime: %v",
+				discardErr,
+			)
+		}
+
+		t.Fatalf("claim runtime: %v", err)
+	}
+
+	t.Cleanup(ownership.Retire)
 
 	select {
 	case <-probeStarted:
@@ -556,20 +590,20 @@ func TestRuntimeStop_CancelsActiveHealthProbe(
 		t.Fatal("health probe did not start")
 	}
 
-	stopDone := make(chan struct{})
+	retireDone := make(chan struct{})
 
 	go func() {
-		rt.Stop()
-		close(stopDone)
+		ownership.Retire()
+		close(retireDone)
 	}()
 
 	select {
-	case <-stopDone:
+	case <-retireDone:
 	case <-time.After(retirementTestTimeout):
 		t.Fatal("runtime retirement did not complete")
 	}
 
-	// Runtime.Stop must have joined the registered worker.
+	// Retirement must have joined the registered worker.
 	select {
 	case <-workerDone:
 	default:

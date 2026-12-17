@@ -34,7 +34,7 @@ func TestGracefulShutdown(t *testing.T) {
 	router.AddRoute("/api", svc)
 
 	rt := runtime.NewRuntime(1, "", router, nil, false, nil)
-	srv := NewServer(rt, testLogger)
+	srv := mustNewServer(t, rt, testLogger)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -172,7 +172,7 @@ func TestGracefulShutdown_ForceCancellation(t *testing.T) {
 	defer backend.Close()
 
 	rt := buildRuntime(t, 1, []string{backend.URL})
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	startDone := make(chan error, 1)
 
@@ -271,7 +271,7 @@ func TestServerShutdown_MarksUnreadyBeforeDrain(t *testing.T) {
 	defer backend.Close()
 
 	rt := buildRuntime(t, 1, []string{backend.URL})
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 	markServerRunningForTest(server)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

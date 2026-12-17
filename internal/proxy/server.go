@@ -38,8 +38,17 @@ const (
 	serverStopped
 )
 
+// publishedRuntime binds a runtime to its exclusive retirement
+// capability.
+//
+// The publication is immutable after construction.
+type publishedRuntime struct {
+	runtime   *runtime.Runtime
+	ownership *runtime.Ownership
+}
+
 type Server struct {
-	runtime   atomic.Pointer[runtime.Runtime]
+	runtime   atomic.Pointer[publishedRuntime]
 	runtimeMu sync.RWMutex
 
 	// Protected by runtimeMu. Once closed, request admission
@@ -97,18 +106,44 @@ type serverShutdownDeps struct {
 	close            func(*http.Server) error
 }
 
-// NewServer creates a proxy server for the given runtime.
-func NewServer(rt *runtime.Runtime, logger *slog.Logger) *Server {
+// NewServer creates a proxy server and claims exclusive ownership
+// of its initial runtime.
+//
+// The runtime must be freshly constructed and must not have been
+// previously claimed or discarded.
+//
+// On success, the server assumes responsibility for retiring the
+// runtime. On failure, runtime ownership remains unchanged.
+func NewServer(
+	rt *runtime.Runtime,
+	logger *slog.Logger,
+) (*Server, error) {
+	if rt == nil {
+		return nil, ErrNilRuntime
+	}
+
+	ownership, err := rt.Claim()
+	if err != nil {
+		return nil, fmt.Errorf(
+			"claim initial runtime: %w",
+			err,
+		)
+	}
+
 	s := &Server{
 		logger:       logger,
 		startDone:    make(chan struct{}),
 		shutdownDone: make(chan struct{}),
 	}
 
-	s.runtime.Store(rt)
+	s.runtime.Store(&publishedRuntime{
+		runtime:   rt,
+		ownership: ownership,
+	})
+
 	s.state.Store(uint32(serverNew))
 
-	return s
+	return s, nil
 }
 
 // httpHandler routes a request through the current runtime and forwards it to
@@ -134,9 +169,9 @@ func (s *Server) httpHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rt := s.runtime.Load()
+	publication := s.runtime.Load()
 
-	if rt == nil {
+	if publication == nil {
 		s.runtimeMu.RUnlock()
 
 		http.Error(
@@ -146,6 +181,8 @@ func (s *Server) httpHandler(w http.ResponseWriter, r *http.Request) {
 		)
 		return
 	}
+
+	rt := publication.runtime
 
 	rt.AcquireRequest()
 	s.runtimeMu.RUnlock()
@@ -252,12 +289,12 @@ func (s *Server) Start(addr string) error {
 	})
 }
 
-// Start initializes and serves the HTTP server for the current runtime.
+// start initializes and serves the HTTP server for the current runtime.
 //
 // A successful start transitions the server to serverRunning only after
 // http.Server.Serve has registered its listener and entered Accept.
 //
-// Start blocks until Serve returns.
+// start blocks until Serve returns.
 func (s *Server) start(addr string, deps serverStartDeps) error {
 	s.runtimeMu.Lock()
 
@@ -283,7 +320,8 @@ func (s *Server) start(addr string, deps serverStartDeps) error {
 		return ErrServerStopped
 	}
 
-	rt := s.runtime.Load()
+	publication := s.runtime.Load()
+	rt := publication.runtime
 
 	s.runtimeMu.Unlock()
 
@@ -336,7 +374,7 @@ func (s *Server) start(addr string, deps serverStartDeps) error {
 			// This goroutine now owns the cleanup.
 			s.ready.Store(false)
 			s.state.Store(uint32(serverShuttingDown))
-			rt = s.runtime.Load()
+			publication = s.runtime.Load()
 		}
 
 		s.completeStartLocked("", err)
@@ -344,7 +382,7 @@ func (s *Server) start(addr string, deps serverStartDeps) error {
 		s.runtimeMu.Unlock()
 
 		if ownsCleanup {
-			s.retireRuntimes(rt)
+			s.retireRuntimes(publication)
 			s.completeShutdown(nil)
 		}
 
@@ -661,7 +699,7 @@ func (s *Server) shutdown(
 		}
 
 		// Retire the runtime regardless of whether Close returned
-		// an error. Runtime.Stop waits for outstanding requests and
+		// an error. Runtime retirement waits for outstanding requests and
 		// workers, so it may take additional time.
 		s.retireRuntimes(rt)
 
@@ -684,15 +722,16 @@ func (s *Server) shutdown(
 	}
 }
 
-// Reload installs a new runtime and retires the previous runtime.
+// Reload claims and publishes a new runtime, then retires the
+// previously published runtime.
 //
 // Reload is only allowed while the server is running.
 //
-// The caller must supply a freshly constructed runtime that has never
-// previously been published or retired.
+// The candidate must be freshly constructed and must not have
+// been previously claimed or discarded.
 //
-// Ownership of the new runtime transfers to the server on successful
-// publication. If Reload rejects the runtime, ownership remains unchanged.
+// Ownership transfers to the server on successful publication.
+// If Reload rejects the candidate, ownership remains unchanged.
 func (s *Server) Reload(newRuntime *runtime.Runtime) error {
 	s.runtimeMu.Lock()
 
@@ -706,15 +745,34 @@ func (s *Server) Reload(newRuntime *runtime.Runtime) error {
 		return ErrNilRuntime
 	}
 
-	oldRuntime := s.runtime.Load()
+	oldPublication := s.runtime.Load()
 
-	if newRuntime == oldRuntime {
+	if newRuntime == oldPublication.runtime {
 		s.runtimeMu.Unlock()
 		return ErrRuntimeAlreadyActive
 	}
 
+	// Claim the candidate before publishing it.
+	//
+	// Claim rejects runtimes owned by another publisher and
+	// runtimes undergoing or having completed cleanup.
+	ownership, err := newRuntime.Claim()
+	if err != nil {
+		s.runtimeMu.Unlock()
+
+		return fmt.Errorf(
+			"claim reload runtime: %w",
+			err,
+		)
+	}
+
+	newPublication := &publishedRuntime{
+		runtime:   newRuntime,
+		ownership: ownership,
+	}
+
 	// Publish the new runtime while request acquisition is excluded.
-	s.runtime.Store(newRuntime)
+	s.runtime.Store(newPublication)
 
 	// Register retirement before releasing runtimeMu.
 	// Shutdown cannot begin waiting before this registration.
@@ -731,17 +789,18 @@ func (s *Server) Reload(newRuntime *runtime.Runtime) error {
 	if s.logger != nil {
 		s.logger.Info(
 			"runtime reloaded",
-			"old_generation", oldRuntime.Generation,
+			"old_generation", oldPublication.runtime.Generation,
 			"new_generation", newRuntime.Generation,
 		)
 	}
 
-	oldRuntime.Stop()
+	// Only the ownership capability may retire a published runtime.
+	oldPublication.ownership.Retire()
 
 	if s.logger != nil {
 		s.logger.Info(
 			"runtime retired",
-			"generation", oldRuntime.Generation,
+			"generation", oldPublication.runtime.Generation,
 		)
 	}
 
@@ -749,20 +808,20 @@ func (s *Server) Reload(newRuntime *runtime.Runtime) error {
 }
 
 // retireRuntimes permanently closes request admission, retires the
-// active runtime, and waits for all previously published runtimes
-// to finish retirement.
+// active runtime through its ownership capability, and waits for
+// all previously published runtimes to finish retirement.
 //
 // Only the lifecycle shutdown owner may call this method.
 // The server must already be in serverShuttingDown.
 //
 // runtimeMu must not be held by the caller.
-func (s *Server) retireRuntimes(rt *runtime.Runtime) {
+func (s *Server) retireRuntimes(publication *publishedRuntime) {
 	s.runtimeMu.Lock()
 	s.admissionClosed = true
 	s.runtimeMu.Unlock()
 
-	if rt != nil {
-		rt.Stop()
+	if publication != nil {
+		publication.ownership.Retire()
 	}
 
 	s.retirementWG.Wait()
@@ -811,7 +870,10 @@ func (s *Server) completeStart(addr string, err error) {
 // Serve termination after startup.
 //
 // startupPending indicates whether WaitStarted still needs a result.
-func (s *Server) handleServeError(serveErr error, startupPending bool) error {
+func (s *Server) handleServeError(
+	serveErr error,
+	startupPending bool,
+) error {
 	if serveErr == nil {
 		serveErr = errors.New("http.Server.Serve returned unexpectedly")
 	}
@@ -823,7 +885,7 @@ func (s *Server) handleServeError(serveErr error, startupPending bool) error {
 	ownsCleanup := currentState == serverStarting ||
 		currentState == serverRunning
 
-	var rt *runtime.Runtime
+	var publication *publishedRuntime
 	var srv *http.Server
 	var forceCancel context.CancelFunc
 
@@ -831,7 +893,7 @@ func (s *Server) handleServeError(serveErr error, startupPending bool) error {
 		s.ready.Store(false)
 		s.state.Store(uint32(serverShuttingDown))
 
-		rt = s.runtime.Load()
+		publication = s.runtime.Load()
 		srv = s.srv
 		forceCancel = s.forceCancel
 	}
@@ -862,7 +924,7 @@ func (s *Server) handleServeError(serveErr error, startupPending bool) error {
 			forceCancel()
 		}
 
-		s.retireRuntimes(rt)
+		s.retireRuntimes(publication)
 
 		s.completeShutdown(nil)
 	}

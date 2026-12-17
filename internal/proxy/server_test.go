@@ -93,9 +93,12 @@ func markServerRunningForTest(server *Server) {
 }
 
 func newRunningServerForShutdownTest(
+	t *testing.T,
 	rt *runtime.Runtime,
 ) *Server {
-	server := NewServer(rt, testLogger)
+	t.Helper()
+
+	server := mustNewServer(t, rt, testLogger)
 
 	server.srv = &http.Server{}
 	server.forceCancel = func() {}
@@ -134,7 +137,7 @@ func buildRuntime(t *testing.T, generation uint64, targetURLs []string) *runtime
 	)
 }
 
-func buildRuntimeBlockedOnStop(
+func buildRuntimeBlockedOnRetirement(
 	t *testing.T,
 	generation uint64,
 ) (*runtime.Runtime, <-chan struct{}, func()) {
@@ -153,7 +156,7 @@ func buildRuntimeBlockedOnStop(
 		},
 	)
 
-	// Keep Runtime.Stop() blocked until the test explicitly releases it.
+	// Keep runtime retirement blocked until the test explicitly releases it.
 	rt.AddWorker()
 
 	var releaseOnce sync.Once
@@ -204,7 +207,7 @@ func buildTracingRuntime(
 // setupProxy creates a server backed by a test runtime
 func setupProxy(t *testing.T, targetURLs []string) *Server {
 	t.Helper()
-	return NewServer(buildRuntime(t, 1, targetURLs), testLogger)
+	return mustNewServer(t, buildRuntime(t, 1, targetURLs), testLogger)
 }
 
 // TestProxyFlow_Basic verifies that requests are routed to the configured backend
@@ -291,12 +294,11 @@ func TestProxyFlow_HTTPServerSpan(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	proxy := NewServer(
-		buildTracingRuntime(
-			t,
-			7,
-			[]string{backend.URL},
-		),
+	proxy := mustNewServer(t, buildTracingRuntime(
+		t,
+		7,
+		[]string{backend.URL},
+	),
 		testLogger,
 	)
 
@@ -442,8 +444,7 @@ func TestProxyFlow_HTTPServerSpan_Disabled(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	proxy := NewServer(
-		buildRuntime(t, 1, []string{backend.URL}),
+	proxy := mustNewServer(t, buildRuntime(t, 1, []string{backend.URL}),
 		testLogger,
 	)
 
@@ -489,12 +490,11 @@ func TestProxyFlow_HTTPServerSpan_InternalServerError(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	proxy := NewServer(
-		buildTracingRuntime(
-			t,
-			8,
-			[]string{backend.URL},
-		),
+	proxy := mustNewServer(t, buildTracingRuntime(
+		t,
+		8,
+		[]string{backend.URL},
+	),
 		testLogger,
 	)
 
@@ -656,7 +656,7 @@ func TestServerReload_RuntimeSwap(t *testing.T) {
 	rt1 := buildRuntime(t, 1, []string{backendA.URL})
 	rt2 := buildRuntime(t, 2, []string{backendB.URL})
 
-	server := NewServer(rt1, testLogger)
+	server := mustNewServer(t, rt1, testLogger)
 	markServerRunningForTest(server)
 
 	req := httptest.NewRequest(http.MethodGet, "/api", nil)
@@ -702,7 +702,7 @@ func TestServerReload_WaitsForActiveRequests(t *testing.T) {
 	rt1 := buildRuntime(t, 1, []string{backend.URL})
 	rt2 := buildRuntime(t, 2, []string{backend.URL})
 
-	server := NewServer(rt1, testLogger)
+	server := mustNewServer(t, rt1, testLogger)
 	markServerRunningForTest(server)
 
 	requestDone := make(chan struct{})
@@ -774,7 +774,7 @@ func TestServerReload_AfterShutdownBegins(t *testing.T) {
 	rt1 := buildRuntime(t, 1, []string{backend.URL})
 	rt2 := buildRuntime(t, 2, []string{backend.URL})
 
-	server := NewServer(rt1, testLogger)
+	server := mustNewServer(t, rt1, testLogger)
 	markServerRunningForTest(server)
 
 	// Create a real HTTP server for Shutdown() to operate on
@@ -866,7 +866,7 @@ func TestServerReload_AfterShutdownBegins(t *testing.T) {
 	}
 
 	// The old runtime must still be installed
-	if got := server.runtime.Load().Generation; got != rt1.Generation {
+	if got := activeRuntimeForTest(server).Generation; got != rt1.Generation {
 		t.Fatalf(
 			"runtime changed during shutdown: expected generation %d, got %d",
 			rt1.Generation,
@@ -924,7 +924,7 @@ func TestServerShutdown_AfterReloadStopsNewRuntime(t *testing.T) {
 	rt1 := buildRuntime(t, 1, []string{backend.URL})
 	rt2 := buildRuntime(t, 2, []string{backend.URL})
 
-	server := NewServer(rt1, testLogger)
+	server := mustNewServer(t, rt1, testLogger)
 	markServerRunningForTest(server)
 
 	// Reload must succeed while the server is running
@@ -932,7 +932,7 @@ func TestServerShutdown_AfterReloadStopsNewRuntime(t *testing.T) {
 		t.Fatalf("reload failed: %v", err)
 	}
 
-	if got := server.runtime.Load().Generation; got != rt2.Generation {
+	if got := activeRuntimeForTest(server).Generation; got != rt2.Generation {
 		t.Fatalf(
 			"expected runtime generation %d after reload, got %d",
 			rt2.Generation,
@@ -963,7 +963,7 @@ func TestServerReload_AfterStopped(t *testing.T) {
 	rt1 := buildRuntime(t, 1, []string{backend.URL})
 	rt2 := buildRuntime(t, 2, []string{backend.URL})
 
-	server := NewServer(rt1, testLogger)
+	server := mustNewServer(t, rt1, testLogger)
 	markServerRunningForTest(server)
 
 	// Shut the server down completely
@@ -989,7 +989,7 @@ func TestServerReload_AfterStopped(t *testing.T) {
 	}
 
 	// The stopped server must continue pointing at the original runtime
-	if got := server.runtime.Load().Generation; got != rt1.Generation {
+	if got := activeRuntimeForTest(server).Generation; got != rt1.Generation {
 		t.Fatalf(
 			"runtime changed after server stopped: expected generation %d, got %d",
 			rt1.Generation,
@@ -1015,7 +1015,7 @@ func TestServerShutdown_ConcurrentCallsWaitForSameShutdown(t *testing.T) {
 	defer backend.Close()
 
 	rt := buildRuntime(t, 1, []string{backend.URL})
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 	markServerRunningForTest(server)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1157,7 +1157,7 @@ func TestServerReload_ConcurrentReloads(t *testing.T) {
 	rt2 := runtime.NewRuntime(2, "", nil, nil, false, nil)
 	rt3 := runtime.NewRuntime(3, "", nil, nil, false, nil)
 
-	server := NewServer(rt1, testLogger)
+	server := mustNewServer(t, rt1, testLogger)
 	markServerRunningForTest(server)
 
 	start := make(chan struct{})
@@ -1193,7 +1193,7 @@ func TestServerReload_ConcurrentReloads(t *testing.T) {
 		}
 	}
 
-	finalRuntime := server.runtime.Load()
+	finalRuntime := activeRuntimeForTest(server)
 	if finalRuntime == nil {
 		t.Fatal("expected an active runtime after concurrent reload")
 	}
@@ -1222,7 +1222,7 @@ func TestServerStart_ListenerFailureStopsServer(t *testing.T) {
 	defer backend.Close()
 
 	rt := buildRuntime(t, 1, []string{backend.URL})
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	// Occupy the address so the server's listener creation fails
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1259,7 +1259,7 @@ func TestServerStart_UnexpectedServeFailureStopsServer(t *testing.T) {
 	defer backend.Close()
 
 	rt := buildRuntime(t, 1, []string{backend.URL})
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	startDone := make(chan error, 1)
 
@@ -1320,8 +1320,8 @@ func TestServerStart_UnexpectedServeFailureStopsServer(t *testing.T) {
 }
 
 func TestServerStart_ListenerFailureWaitsForRuntimeCleanup(t *testing.T) {
-	rt, stopStarted, releaseWorker := buildRuntimeBlockedOnStop(t, 1)
-	server := NewServer(rt, testLogger)
+	rt, stopStarted, releaseWorker := buildRuntimeBlockedOnRetirement(t, 1)
+	server := mustNewServer(t, rt, testLogger)
 
 	// Occupy the address to force net.Listen() to fail.
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1336,7 +1336,7 @@ func TestServerStart_ListenerFailureWaitsForRuntimeCleanup(t *testing.T) {
 		startDone <- server.Start(listener.Addr().String())
 	}()
 
-	// Runtime.Stop() must have started before testing concurrent shutdown.
+	// Runtime retirement must have started before testing concurrent shutdown.
 	select {
 	case <-stopStarted:
 	case err := <-startDone:
@@ -1351,7 +1351,7 @@ func TestServerStart_ListenerFailureWaitsForRuntimeCleanup(t *testing.T) {
 		shutdownDone <- server.Shutdown(time.Second)
 	}()
 
-	// Shutdown must not report success while Runtime.Stop() is blocked.
+	// Shutdown must not report success while runtime retirement is blocked.
 	select {
 	case err := <-shutdownDone:
 		t.Fatalf("Shutdown returned before runtime cleanup completed: %v", err)
@@ -1387,8 +1387,8 @@ func TestServerStart_ListenerFailureWaitsForRuntimeCleanup(t *testing.T) {
 func TestServerStart_UnexpectedServeFailureWaitsForRuntimeCleanup(
 	t *testing.T,
 ) {
-	rt, stopStarted, releaseWorker := buildRuntimeBlockedOnStop(t, 1)
-	server := NewServer(rt, testLogger)
+	rt, stopStarted, releaseWorker := buildRuntimeBlockedOnRetirement(t, 1)
+	server := mustNewServer(t, rt, testLogger)
 
 	startDone := make(chan error, 1)
 
@@ -1480,7 +1480,7 @@ func TestServerShutdown_BeforeStartPreventsStart(t *testing.T) {
 		nil,
 	)
 
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	if err := server.Shutdown(time.Second); err != nil {
 		t.Fatalf("shutdown failed: %v", err)
@@ -1522,7 +1522,7 @@ func TestServerStart_ConcurrentCallsOnlyOneStarts(t *testing.T) {
 		nil,
 	)
 
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	listenEntered := make(chan struct{})
 	releaseListen := make(chan struct{})
@@ -1614,7 +1614,7 @@ func TestServerStart_ShutdownBeforeListenerPublication(t *testing.T) {
 		nil,
 	)
 
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	listenEntered := make(chan struct{})
 	releaseListen := make(chan struct{})
@@ -1731,7 +1731,7 @@ func TestServerStart_ShutdownBeforeServeRegistration(t *testing.T) {
 		nil,
 	)
 
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	serveEntered := make(chan struct{})
 	releaseServe := make(chan struct{})
@@ -1864,7 +1864,7 @@ func TestServerWaitStarted_MultipleWaiters(t *testing.T) {
 		nil,
 	)
 
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	type result struct {
 		addr string
@@ -1957,7 +1957,7 @@ func TestServerWaitStarted_MultipleWaitersOnFailure(t *testing.T) {
 		nil,
 	)
 
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	type result struct {
 		addr string
@@ -2055,7 +2055,7 @@ func TestServerStart_ServeFailureBeforeAccept(t *testing.T) {
 		nil,
 	)
 
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	var createdListener *closeTrackingListener
 
@@ -2193,7 +2193,7 @@ func TestServerStart_ListenerFailureRacesWithShutdown(t *testing.T) {
 		},
 	)
 
-	// Keep Runtime.Stop() blocked until the test releases this worker.
+	// Keep runtime retirement blocked until the test releases this worker.
 	rt.AddWorker()
 
 	var releaseWorkerOnce sync.Once
@@ -2202,7 +2202,7 @@ func TestServerStart_ListenerFailureRacesWithShutdown(t *testing.T) {
 	}
 	t.Cleanup(releaseWorker)
 
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	listenEntered := make(chan struct{})
 	releaseListen := make(chan struct{})
@@ -2276,14 +2276,14 @@ func TestServerStart_ListenerFailureRacesWithShutdown(t *testing.T) {
 		t.Fatalf("WaitStarted error = %v, want %v", err, expectedErr)
 	}
 
-	// Shutdown owns cleanup and must have reached Runtime.Stop().
+	// Shutdown owns cleanup and must have reached runtime retirement.
 	select {
 	case <-stopStarted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Shutdown did not begin runtime cleanup")
 	}
 
-	// Runtime.Stop() must remain blocked while the worker is active.
+	// Runtime retirement must remain blocked while the worker is active.
 	// Release it so shutdown can finish.
 	releaseWorker()
 
@@ -2342,7 +2342,7 @@ func TestServerStart_UnexpectedServeFailureRacesWithShutdown(t *testing.T) {
 		},
 	)
 
-	// Keep Runtime.Stop() blocked until explicitly released.
+	// Keep runtime retirement blocked until explicitly released.
 	rt.AddWorker()
 
 	var releaseWorkerOnce sync.Once
@@ -2351,7 +2351,7 @@ func TestServerStart_UnexpectedServeFailureRacesWithShutdown(t *testing.T) {
 	}
 	t.Cleanup(releaseWorker)
 
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	serveReturned := make(chan struct{})
 	releaseServeResult := make(chan struct{})
@@ -2450,7 +2450,7 @@ func TestServerStart_UnexpectedServeFailureRacesWithShutdown(t *testing.T) {
 	}
 
 	// Start must not have completed shutdown itself.
-	// The registered worker still prevents Runtime.Stop() from finishing.
+	// The registered worker still prevents runtime retirement from finishing.
 	select {
 	case err := <-shutdownResult:
 		t.Fatalf(
@@ -2517,7 +2517,7 @@ func TestServerShutdown_ForcedCloseAfterSecondTimeout(t *testing.T) {
 		},
 	)
 
-	server := newRunningServerForShutdownTest(rt)
+	server := newRunningServerForShutdownTest(t, rt)
 
 	server.forceCancel = func() {
 		forceCancelCalls++
@@ -2608,7 +2608,7 @@ func TestServerShutdown_ForcedCloseFailure(t *testing.T) {
 		},
 	)
 
-	server := newRunningServerForShutdownTest(rt)
+	server := newRunningServerForShutdownTest(t, rt)
 
 	server.forceCancel = func() {}
 
@@ -2702,7 +2702,7 @@ func TestServerShutdown_ConcurrentCallersReceiveSameFailure(t *testing.T) {
 		},
 	)
 
-	server := newRunningServerForShutdownTest(rt)
+	server := newRunningServerForShutdownTest(t, rt)
 	server.forceCancel = func() {}
 
 	firstDeps := serverShutdownDeps{
@@ -2867,7 +2867,7 @@ func TestServerShutdown_RuntimeStoppedExactlyOnce(t *testing.T) {
 		},
 	)
 
-	server := newRunningServerForShutdownTest(rt)
+	server := newRunningServerForShutdownTest(t, rt)
 
 	deps := serverShutdownDeps{
 		gracefulShutdown: func(
@@ -2995,7 +2995,7 @@ func TestServerShutdown_ForcedCloseClosesActiveConnection(t *testing.T) {
 	defer backend.Close()
 
 	rt := buildRuntime(t, 1, []string{backend.URL})
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	startResult := make(chan error, 1)
 
@@ -3157,7 +3157,7 @@ func TestServerReload_RequestsUseCorrectRuntimeDuringReload(t *testing.T) {
 	rt1 := buildRuntime(t, 1, []string{backendA.URL})
 	rt2 := buildRuntime(t, 2, []string{backendB.URL})
 
-	server := NewServer(rt1, testLogger)
+	server := mustNewServer(t, rt1, testLogger)
 
 	startResult := make(chan error, 1)
 
@@ -3218,7 +3218,7 @@ func TestServerReload_RequestsUseCorrectRuntimeDuringReload(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 
 	for {
-		current := server.runtime.Load()
+		current := activeRuntimeForTest(server)
 
 		if current != nil && current.Generation == rt2.Generation {
 			break
@@ -3324,11 +3324,11 @@ func TestServerReload_RequestsUseCorrectRuntimeDuringReload(t *testing.T) {
 
 func TestServerReload_RacesWithShutdownRetiresBothRuntimes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rt1, oldStopStarted, releaseOld := buildRuntimeBlockedOnStop(t, 1)
+		rt1, oldStopStarted, releaseOld := buildRuntimeBlockedOnRetirement(t, 1)
 
-		rt2, newStopStarted, releaseNew := buildRuntimeBlockedOnStop(t, 2)
+		rt2, newStopStarted, releaseNew := buildRuntimeBlockedOnRetirement(t, 2)
 
-		server := NewServer(rt1, testLogger)
+		server := mustNewServer(t, rt1, testLogger)
 		markServerRunningForTest(server)
 
 		defer releaseOld()
@@ -3349,7 +3349,7 @@ func TestServerReload_RacesWithShutdownRetiresBothRuntimes(t *testing.T) {
 			t.Fatal("Reload did not begin retiring Runtime 1")
 		}
 
-		if got := server.runtime.Load(); got != rt2 {
+		if got := activeRuntimeForTest(server); got != rt2 {
 			t.Fatal("Runtime 2 was not published")
 		}
 
@@ -3441,7 +3441,7 @@ func TestServerReload_RacesWithShutdownRetiresBothRuntimes(t *testing.T) {
 			t.Fatal("server remained ready after shutdown")
 		}
 
-		if got := server.runtime.Load(); got != rt2 {
+		if got := activeRuntimeForTest(server); got != rt2 {
 			t.Fatal("active runtime pointer changed during shutdown")
 		}
 	})
@@ -3514,7 +3514,7 @@ func TestServerReload_ConcurrentRequestsAndReloads(t *testing.T) {
 	}
 
 	initialRuntime := buildRuntime(t, 1, []string{backendURLs[0]})
-	server := NewServer(initialRuntime, testLogger)
+	server := mustNewServer(t, initialRuntime, testLogger)
 
 	startResult := make(chan error, 1)
 
@@ -3757,7 +3757,7 @@ func TestServerReload_ConcurrentRequestsAndReloads(t *testing.T) {
 	)
 
 	// The active runtime must remain valid after all reloads.
-	activeRuntime := server.runtime.Load()
+	activeRuntime := activeRuntimeForTest(server)
 
 	if activeRuntime == nil {
 		t.Fatal("active runtime is nil after concurrent reloads")
@@ -3883,7 +3883,7 @@ func TestServerReload_RequestWaitingForRuntimeLockUsesNewRuntime(t *testing.T) {
 
 	rt2 := buildRuntime(t, 2, []string{backendB.URL})
 
-	server := NewServer(rt1, testLogger)
+	server := mustNewServer(t, rt1, testLogger)
 
 	// Observe when the HTTP server accepts the request connection.
 	requestAccepted := make(chan struct{}, 1)
@@ -4039,7 +4039,7 @@ func TestServerReload_RequestWaitingForRuntimeLockUsesNewRuntime(t *testing.T) {
 	}
 
 	// Runtime 2 must now be active.
-	if got := server.runtime.Load(); got != rt2 {
+	if got := activeRuntimeForTest(server); got != rt2 {
 		t.Fatal("Runtime 2 was not installed")
 	}
 
@@ -4090,7 +4090,7 @@ func TestServerReload_RequestWaitingForRuntimeLockUsesNewRuntime(t *testing.T) {
 	}
 
 	// The new runtime must remain active.
-	if got := server.runtime.Load(); got != rt2 {
+	if got := activeRuntimeForTest(server); got != rt2 {
 		t.Fatal("Runtime 2 was unexpectedly replaced")
 	}
 
@@ -4147,7 +4147,7 @@ func TestServerShutdown_RequestWaitingForRuntimeLockIsDrained(t *testing.T) {
 	t.Cleanup(releaseRequest)
 
 	rt := buildRuntime(t, 1, []string{backend.URL})
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	// Ensure the proxy server is shut down even if an assertion
 	// fails before the normal shutdown sequence completes.
@@ -4156,17 +4156,26 @@ func TestServerShutdown_RequestWaitingForRuntimeLockIsDrained(t *testing.T) {
 		_ = server.Shutdown(5 * time.Second)
 	})
 
-	// Observe when the HTTP server marks a connection as active.
-	requestAccepted := make(chan struct{}, 1)
+	// StateActive can fire before net/http decides whether to dispatch
+	// the request. Signal from inside the handler, past that decision.
+	handlerEntered := make(chan struct{})
+	drainStarted := make(chan struct{})
+	signalEntry := sync.OnceFunc(func() { close(handlerEntered) })
 
 	startDeps := realServerStartDeps()
-	startDeps.connState = func(conn net.Conn, state http.ConnState) {
-		if state == http.StateActive {
-			select {
-			case requestAccepted <- struct{}{}:
-			default:
+	serve := startDeps.serve
+	startDeps.serve = func(srv *http.Server, ln net.Listener) error {
+		next := srv.Handler
+		srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api" {
+				signalEntry()
 			}
-		}
+			next.ServeHTTP(w, r)
+		})
+
+		// Torus can call http.Server.Shutdown again after a timeout.
+		srv.RegisterOnShutdown(sync.OnceFunc(func() { close(drainStarted) }))
+		return serve(srv, ln)
 	}
 
 	startResult := make(chan error, 1)
@@ -4278,31 +4287,41 @@ func TestServerShutdown_RequestWaitingForRuntimeLockIsDrained(t *testing.T) {
 		}
 	}()
 
-	// Wait until the HTTP server marks the request connection
-	// as active. The handler cannot acquire runtimeMu ahead
-	// of the pending Shutdown writer.
+	// Shutdown is queued as a writer. The dispatched handler cannot
+	// acquire its runtime read lock ahead of that writer.
 	select {
-	case <-requestAccepted:
+	case <-handlerEntered:
+	case result := <-requestResult:
+		t.Fatalf("request ended before dispatch: %+v", result)
 	case <-time.After(3 * time.Second):
-		t.Fatal("HTTP server did not accept the request")
+		t.Fatal("HTTP server did not dispatch /api")
 	}
 
-	// Release our read lock. The queued Shutdown writer must
-	// acquire the lock before the request handler can acquire
-	// its read lock.
 	server.runtimeMu.RUnlock()
 	lockHeld = false
 
-	// Verify Shutdown has won the lifecycle transition.
-	waitForServerState(t, server, serverShuttingDown)
+	// The backend and the HTTP shutdown callback can run in either
+	// order. Keep the backend blocked until both have been observed.
+	waitFor := func(event <-chan struct{}, name string) {
+		t.Helper()
+		select {
+		case <-event:
+		case result := <-requestResult:
+			t.Fatalf("request ended while waiting for %s: %+v", name, result)
+		case err := <-shutdownResult:
+			t.Fatalf("Shutdown returned while waiting for %s: %v", name, err)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s", name)
+		}
+	}
+	waitFor(drainStarted, "HTTP shutdown to start")
+	waitFor(requestStarted, "the request to reach the backend")
 
-	// The accepted request must still be allowed to execute.
-	// Shutdown should drain it rather than retire its runtime
-	// before request processing completes.
-	select {
-	case <-requestStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("request did not reach the backend during shutdown")
+	if got := serverState(server.state.Load()); got != serverShuttingDown {
+		t.Fatalf("server state = %v during drain, want serverShuttingDown", got)
+	}
+	if server.ready.Load() {
+		t.Fatal("server remained ready during drain")
 	}
 
 	// Shutdown must not complete while the backend request
@@ -4388,7 +4407,7 @@ func TestServerHandler_AfterShutdownRejectsRequests(t *testing.T) {
 	defer backend.Close()
 
 	rt := buildRuntime(t, 1, []string{backend.URL})
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 
 	handler := server.Handler()
 
@@ -4454,9 +4473,9 @@ func TestServerHandler_AfterShutdownRejectsRequests(t *testing.T) {
 
 func TestServerShutdown_ClosesAdmissionBeforeRuntimeStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rt, stopStarted, releaseWorker := buildRuntimeBlockedOnStop(t, 1)
+		rt, stopStarted, releaseWorker := buildRuntimeBlockedOnRetirement(t, 1)
 
-		server := NewServer(rt, testLogger)
+		server := mustNewServer(t, rt, testLogger)
 
 		defer releaseWorker()
 
@@ -4530,17 +4549,17 @@ func TestServerShutdown_ClosesAdmissionBeforeRuntimeStop(t *testing.T) {
 
 func TestServerShutdown_WaitsForMultipleRetiringRuntimes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rt1, stop1, release1 := buildRuntimeBlockedOnStop(t, 1)
+		rt1, stop1, release1 := buildRuntimeBlockedOnRetirement(t, 1)
 
-		rt2, stop2, release2 := buildRuntimeBlockedOnStop(t, 2)
+		rt2, stop2, release2 := buildRuntimeBlockedOnRetirement(t, 2)
 
-		rt3, stop3, release3 := buildRuntimeBlockedOnStop(t, 3)
+		rt3, stop3, release3 := buildRuntimeBlockedOnRetirement(t, 3)
 
 		defer release1()
 		defer release2()
 		defer release3()
 
-		server := NewServer(rt1, testLogger)
+		server := mustNewServer(t, rt1, testLogger)
 		markServerRunningForTest(server)
 
 		reload1Result := make(chan error, 1)
@@ -4560,7 +4579,7 @@ func TestServerShutdown_WaitsForMultipleRetiringRuntimes(t *testing.T) {
 			t.Fatal("Runtime 1 retirement did not begin")
 		}
 
-		if got := server.runtime.Load(); got != rt2 {
+		if got := activeRuntimeForTest(server); got != rt2 {
 			t.Fatal("Runtime 2 was not published")
 		}
 
@@ -4577,7 +4596,7 @@ func TestServerShutdown_WaitsForMultipleRetiringRuntimes(t *testing.T) {
 			t.Fatal("Runtime 2 retirement did not begin")
 		}
 
-		if got := server.runtime.Load(); got != rt3 {
+		if got := activeRuntimeForTest(server); got != rt3 {
 			t.Fatal("Runtime 3 was not published")
 		}
 
@@ -4679,16 +4698,16 @@ func TestServerShutdown_WaitsForMultipleRetiringRuntimes(t *testing.T) {
 			t.Fatal("server remained ready after shutdown")
 		}
 
-		if got := server.runtime.Load(); got != rt3 {
+		if got := activeRuntimeForTest(server); got != rt3 {
 			t.Fatal("active runtime pointer changed during shutdown")
 		}
 	})
 }
 
 func TestServerReload_RejectsNilRuntime(t *testing.T) {
-	rt, stopStarted, releaseWorker := buildRuntimeBlockedOnStop(t, 1)
+	rt, stopStarted, releaseWorker := buildRuntimeBlockedOnRetirement(t, 1)
 
-	server := NewServer(rt, testLogger)
+	server := mustNewServer(t, rt, testLogger)
 	markServerRunningForTest(server)
 
 	t.Cleanup(func() {
@@ -4702,7 +4721,7 @@ func TestServerReload_RejectsNilRuntime(t *testing.T) {
 		t.Fatalf("Reload(nil) error = %v, want %v", err, ErrNilRuntime)
 	}
 
-	if got := server.runtime.Load(); got != rt {
+	if got := activeRuntimeForTest(server); got != rt {
 		t.Fatal("nil reload changed the active runtime")
 	}
 
@@ -4723,9 +4742,9 @@ func TestServerReload_RejectsNilRuntime(t *testing.T) {
 
 func TestServerReload_RejectsCurrentRuntime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rt, stopStarted, releaseWorker := buildRuntimeBlockedOnStop(t, 1)
+		rt, stopStarted, releaseWorker := buildRuntimeBlockedOnRetirement(t, 1)
 
-		server := NewServer(rt, testLogger)
+		server := mustNewServer(t, rt, testLogger)
 		markServerRunningForTest(server)
 
 		defer func() {
@@ -4754,7 +4773,7 @@ func TestServerReload_RejectsCurrentRuntime(t *testing.T) {
 			t.Fatal("Reload blocked instead of rejecting the active runtime")
 		}
 
-		if got := server.runtime.Load(); got != rt {
+		if got := activeRuntimeForTest(server); got != rt {
 			t.Fatal("rejected reload changed the active runtime")
 		}
 

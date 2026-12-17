@@ -13,7 +13,7 @@ import (
 	"torus-proxy/internal/runtime"
 )
 
-func TestManagerReload_StopsRuntimeWhenServerRejectsReload(t *testing.T) {
+func TestManagerReload_PropagatesServerRejection(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("healthy"))
@@ -56,7 +56,7 @@ observability:
 		&slog.HandlerOptions{Level: slog.LevelError},
 	))
 
-	// Build the server with an existing runtime
+	// Build the server with an existing runtime.
 	rt := runtime.NewRuntime(
 		1,
 		"127.0.0.1:0",
@@ -66,12 +66,20 @@ observability:
 		nil,
 	)
 
-	server := proxy.NewServer(rt, logger)
+	server, err := proxy.NewServer(rt, logger)
+	if err != nil {
+		if discardErr := rt.Discard(); discardErr != nil {
+			t.Errorf("discard initial runtime: %v", discardErr)
+		}
 
-	// Move the server through its real shutdown lifecycle
+		t.Fatalf("create proxy server: %v", err)
+	}
+
+	// Move the server through its real shutdown lifecycle.
 	//
-	// NewServer() starts in serverStarting. Calling Shutdown() with
-	// no HTTP server transitions it to serverStopped
+	// NewServer() initializes the server in serverNew.
+	// Calling Shutdown() before Start() retires the initial
+	// runtime and transitions the server to serverStopped.
 	if err := server.Shutdown(0); err != nil {
 		t.Fatalf("failed to shut down test server: %v", err)
 	}
@@ -81,11 +89,11 @@ observability:
 
 	// Reload() must:
 	//
-	// 1. Build a complete new Runtime
-	// 2. Attempt Server.Reload()
-	// 3. Receive ErrServerNotRunning
-	// 4. Stop the newly built Runtime
-	err := manager.Reload()
+	// 1. Build a complete new runtime.
+	// 2. Attempt Server.Reload().
+	// 3. Receive ErrServerNotRunning.
+	// 4. Discard the rejected runtime.
+	err = manager.Reload()
 
 	if !errors.Is(err, proxy.ErrServerNotRunning) {
 		t.Fatalf(

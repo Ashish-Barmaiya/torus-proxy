@@ -101,14 +101,22 @@ func buildRuntime(
 	// Roll back partially constructed resources on failure.
 	//
 	// Before ownership transfer, the builder performs cleanup.
-	// After ownership transfer, Runtime.Stop owns cleanup.
+	// Once resources are transferred to the runtime,
+	// cleanup is governed by its ownership state.
 	defer func() {
 		if committed {
 			return
 		}
 
 		if rt != nil {
-			rt.Stop()
+			if err := rt.Discard(); err != nil {
+				logger.Error(
+					"failed to discard runtime during build rollback",
+					"generation", rt.Generation,
+					"error", err,
+				)
+			}
+
 			return
 		}
 
