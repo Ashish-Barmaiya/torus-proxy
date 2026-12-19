@@ -35,7 +35,7 @@ func (h *readyLog) Handle(ctx context.Context, r slog.Record) error {
 	return h.Handler.Handle(ctx, r)
 }
 
-// The watcher calls Reload synchronously. Read these fields only after it exits.
+// Start joins the reload worker. Read these fields only after Start returns.
 type countedManager struct {
 	manager *reload.Manager
 	cancel  context.CancelFunc

@@ -63,12 +63,27 @@ func (w *Watcher) run(
 	events <-chan fsnotify.Event,
 	watchErrors <-chan error,
 ) error {
+	// Only this loop owns the debounce state. A nil dispatch disables
+	// the send case. An unbuffered handoff keeps reloads serialized.
+	jobs := make(chan struct{})
+	var dispatch chan<- struct{}
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		for range jobs {
+			w.dispatchReload(ctx)
+		}
+	}()
+
 	var debounce *time.Timer
 	var debounceC <-chan time.Time
 	defer func() {
 		if debounce != nil {
 			debounce.Stop()
 		}
+		// Discard pending work and let any admitted reload finish.
+		close(jobs)
+		<-workerDone
 	}()
 
 	for ctx.Err() == nil {
@@ -94,6 +109,9 @@ func (w *Watcher) run(
 				continue
 			}
 
+			// A newer change supersedes even a due reload that has
+			// not yet been accepted by the busy worker.
+			dispatch = nil
 			if debounce != nil {
 				debounce.Stop()
 			}
@@ -102,8 +120,10 @@ func (w *Watcher) run(
 
 		case <-debounceC:
 			debounceC = nil
+			dispatch = jobs
 
-			w.dispatchReload(ctx)
+		case dispatch <- struct{}{}:
+			dispatch = nil
 
 		case err, ok := <-watchErrors:
 			if !ok {
@@ -120,7 +140,7 @@ func (w *Watcher) run(
 }
 
 func (w *Watcher) dispatchReload(ctx context.Context) {
-	// The debounce timer and cancellation can both be ready in select.
+	// Cancellation can race with the handoff to the worker.
 	if ctx.Err() != nil {
 		return
 	}
