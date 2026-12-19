@@ -158,6 +158,8 @@ Once installation has succeeded, runtime supervision belongs to systemd and Toru
 
 The installer is not rerun merely because the Torus process later crashes. systemd is responsible for process restart according to the service policy.
 
+See [Shutdown and termination](shutdown.md) for stop budgets, exit codes and guidance on diagnosing a slow shutdown.
+
 ## Production
 
 For a Linux VM, the systemd deployment is the reference production-oriented deployment model in v0.6.0.
