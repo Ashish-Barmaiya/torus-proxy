@@ -84,11 +84,27 @@ func withTracing(
 	return application(ctx)
 }
 
-func runApplication(ctx context.Context, path string, logger *slog.Logger) error {
+func runApplication(ctx context.Context, path string, logger *slog.Logger) (err error) {
 	if ctx.Err() != nil {
 		return nil
 	}
 	manager := reload.NewManager(path, logger)
+	// Register before the first config read. Events remain pending until
+	// serveApplication observes successful server startup.
+	watcher := configwatcher.New(path, logger, manager)
+	reg, err := watcher.Register()
+	if err != nil {
+		return fmt.Errorf("register configuration watch: %w", err)
+	}
+	defer func() {
+		if closeErr := reg.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close configuration watch: %w", closeErr))
+		}
+	}()
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	rt, err := manager.BuildInitialRuntime()
 	if err != nil {
 		return fmt.Errorf("build initial runtime: %w", err)
@@ -102,9 +118,8 @@ func runApplication(ctx context.Context, path string, logger *slog.Logger) error
 		return errors.Join(fmt.Errorf("create proxy server: %w", err), rt.Discard())
 	}
 	manager.SetServer(server)
-	watcher := configwatcher.New(path, logger, manager)
 
-	return serveApplication(ctx, server, rt.Addr, watcher.Start)
+	return serveApplication(ctx, server, rt.Addr, reg.Run)
 }
 
 // serveApplication takes responsibility for shutting down a newly created
