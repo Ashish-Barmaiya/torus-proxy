@@ -39,9 +39,16 @@ func TestTorusProcess(t *testing.T) {
 
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
 		t.Run(sig.String(), func(t *testing.T) {
-			testProcessDrain(t, bin, sig)
+			testProcessDrain(t, bin, sig, false)
 		})
 	}
+
+	t.Run("forced", func(t *testing.T) {
+		if os.Getenv("TORUS_TEST_FORCED_SHUTDOWN") != "1" {
+			t.Skip("set TORUS_TEST_FORCED_SHUTDOWN=1 to exercise the 25s production drain")
+		}
+		testProcessDrain(t, bin, syscall.SIGTERM, true)
+	})
 
 	t.Run("missing_config", func(t *testing.T) {
 		cmd := torusCommand(t, bin, "-config", newTempConfig(t))
@@ -70,7 +77,12 @@ func TestTorusProcess(t *testing.T) {
 
 func torusCommand(t *testing.T, bin string, args ...string) *exec.Cmd {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	return torusCommandWithTimeout(t, bin, 20*time.Second, args...)
+}
+
+func torusCommandWithTimeout(t *testing.T, bin string, timeout time.Duration, args ...string) *exec.Cmd {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, bin, args...)
 	// Keep host exporter settings and proxy variables out of the child.
@@ -84,12 +96,21 @@ type processLog struct {
 	Trigger    string `json:"trigger"`
 	Error      string `json:"error"`
 	Attempt    int    `json:"attempt"`
+	ElapsedMS  int64  `json:"elapsed_ms"`
 	ShutdownMS *int64 `json:"shutdown_ms"`
 	WatcherMS  *int64 `json:"watcher_wait_ms"`
 	TracingMS  *int64 `json:"tracing_shutdown_ms"`
 }
 
-func testProcessDrain(t *testing.T, bin string, sig syscall.Signal) {
+func testProcessDrain(t *testing.T, bin string, sig syscall.Signal, forced bool) {
+	const firstDrain = 25 * time.Second
+	commandTimeout, clientTimeout := 20*time.Second, 15*time.Second
+	wantAttempt := 1
+	if forced {
+		commandTimeout, clientTimeout = 55*time.Second, 45*time.Second
+		wantAttempt = 2
+	}
+	cancelled := make(chan time.Time, 1)
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	mux := http.NewServeMux()
@@ -97,6 +118,13 @@ func testProcessDrain(t *testing.T, bin string, sig syscall.Signal) {
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("/api", func(w http.ResponseWriter, r *http.Request) {
+		if forced {
+			// Send headers immediately so an upstream header timeout cannot
+			// end the request. Leave the declared response incomplete.
+			w.Header().Set("Content-Length", "7")
+			_, _ = io.WriteString(w, "d")
+			w.(http.Flusher).Flush()
+		}
 		select {
 		case entered <- struct{}{}:
 		case <-r.Context().Done():
@@ -106,6 +134,9 @@ func testProcessDrain(t *testing.T, bin string, sig syscall.Signal) {
 		case <-release:
 			_, _ = io.WriteString(w, "drained")
 		case <-r.Context().Done():
+			if forced {
+				cancelled <- time.Now()
+			}
 		}
 	})
 	backend := httptest.NewServer(mux)
@@ -113,7 +144,7 @@ func testProcessDrain(t *testing.T, bin string, sig syscall.Signal) {
 	path := newTempConfig(t)
 	writeConfig(t, path, "127.0.0.1:0", backend.URL)
 
-	cmd := torusCommand(t, bin, "-config", path)
+	cmd := torusCommandWithTimeout(t, bin, commandTimeout, "-config", path)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -166,16 +197,25 @@ func testProcessDrain(t *testing.T, bin string, sig syscall.Signal) {
 
 	result := make(chan error, 1)
 	go func() {
-		client := &http.Client{Timeout: 15 * time.Second}
+		client := &http.Client{Timeout: clientTimeout}
 		resp, err := client.Get(base + "/api")
-		if err != nil {
-			result <- err
-			return
+		if err == nil {
+			defer resp.Body.Close()
+			var body []byte
+			body, err = io.ReadAll(resp.Body)
+			if err == nil && (resp.StatusCode != http.StatusOK || string(body) != "drained") {
+				result <- fmt.Errorf("unexpected complete response: status=%d body=%q", resp.StatusCode, body)
+				return
+			}
 		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err == nil && (resp.StatusCode != http.StatusOK || string(body) != "drained") {
-			err = fmt.Errorf("status=%d body=%q", resp.StatusCode, body)
+		if forced {
+			// Downstream writes may already have timed out. The backend
+			// cancellation timestamp and second drain establish escalation.
+			if err == nil || errors.Is(err, context.DeadlineExceeded) {
+				result <- fmt.Errorf("want interrupted response, got %v", err)
+				return
+			}
+			err = nil
 		}
 		result <- err
 	}()
@@ -186,24 +226,44 @@ func testProcessDrain(t *testing.T, bin string, sig syscall.Signal) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("request never reached backend")
 	}
+	sent := time.Now()
 	if err := cmd.Process.Signal(sig); err != nil {
 		t.Fatal(err)
 	}
 	if got := next("application shutdown started").Trigger; got != "signal" {
 		t.Fatalf("trigger = %q, want signal", got)
 	}
-	close(release)
+	if forced {
+		warning := next("graceful shutdown failed; cancelling pending requests")
+		if warning.Attempt != 1 || warning.Error != context.DeadlineExceeded.Error() ||
+			warning.ElapsedMS < firstDrain.Milliseconds()-100 {
+			t.Fatalf("unexpected escalation: %+v", warning)
+		}
+		select {
+		case at := <-cancelled:
+			if elapsed := at.Sub(sent); elapsed < firstDrain {
+				t.Fatalf("backend cancelled early after %v", elapsed)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("backend did not observe cancellation after escalation")
+		}
+	} else {
+		close(release)
+	}
 	if err := <-result; err != nil {
 		t.Fatalf("in-flight request: %v", err)
 	}
-	if got := next("HTTP drain complete").Attempt; got != 1 {
-		t.Fatalf("drain attempt = %d, want 1", got)
+	if got := next("HTTP drain complete").Attempt; got != wantAttempt {
+		t.Fatalf("drain attempt = %d, want %d", got, wantAttempt)
 	}
 	next("runtime retirement complete")
 	last := next("Torus shutdown complete")
 	if last.Trigger != "signal" || last.ShutdownMS == nil || last.WatcherMS == nil ||
 		last.TracingMS == nil || *last.ShutdownMS < 0 || *last.WatcherMS < 0 || *last.TracingMS < 0 {
 		t.Fatalf("invalid final report: %s", scanner.Text())
+	}
+	if forced && *last.ShutdownMS < firstDrain.Milliseconds() {
+		t.Fatalf("reported shutdown lasted only %d ms", *last.ShutdownMS)
 	}
 	if scanner.Scan() {
 		t.Fatalf("output after terminal record: %s", scanner.Text())
