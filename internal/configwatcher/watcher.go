@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"path/filepath"
 	"time"
-	"torus-proxy/internal/observability"
 
 	"github.com/fsnotify/fsnotify"
 )
@@ -90,7 +89,6 @@ func (w *Watcher) Start(ctx context.Context) error {
 			debounceC = nil
 
 			if err := w.manager.Reload(); err != nil {
-				observability.RecordRuntimeReload(false)
 				w.logger.Error(
 					"failed to reload configuration",
 					"error", err,
