@@ -15,6 +15,11 @@ ExecStart=/usr/local/bin/torus -config /etc/torus/torus.yaml
 Restart=on-failure
 RestartSec=5
 
+KillSignal=SIGTERM
+KillMode=control-group
+SendSIGKILL=yes
+TimeoutStopSec=45s
+
 NoNewPrivileges=true
 PrivateTmp=true
 

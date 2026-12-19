@@ -2,7 +2,10 @@ services:
   torus:
     build:
       context: ..
-      dockerfile: Dockerfile
+      dockerfile: dockerfile
+
+    stop_signal: SIGTERM
+    stop_grace_period: 45s
 
     command:
       - -config
