@@ -474,13 +474,15 @@ func (s *Server) start(addr string, deps serverStartDeps) error {
 	s.runtimeMu.Lock()
 
 	started := false
+	var boundAddr string
 
 	switch serverState(s.state.Load()) {
 	case serverStarting:
 		s.ready.Store(true)
 		s.state.Store(uint32(serverRunning))
 
-		s.completeStartLocked(ln.Addr().String(), nil)
+		boundAddr = ln.Addr().String()
+		s.completeStartLocked(boundAddr, nil)
 		started = true
 
 	case serverShuttingDown:
@@ -504,7 +506,7 @@ func (s *Server) start(addr string, deps serverStartDeps) error {
 
 		s.logger.Info(
 			"Torus listening",
-			"addr", addr,
+			"addr", boundAddr,
 			"tls", rt.TLSConfig != nil,
 		)
 	}
