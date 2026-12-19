@@ -28,21 +28,22 @@ func New(configPath string, logger *slog.Logger, manager ReloadManager) *Watcher
 }
 
 func (w *Watcher) Start(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return err
 	}
 	defer watcher.Close()
 
-	var debounce *time.Timer
-	var debounceC <-chan time.Time
-
 	configPath, err := filepath.Abs(w.configPath)
 	if err != nil {
 		return err
 	}
 
-	dir := filepath.Dir(w.configPath)
+	dir := filepath.Dir(configPath)
 
 	if err := watcher.Add(dir); err != nil {
 		return err
@@ -53,15 +54,29 @@ func (w *Watcher) Start(ctx context.Context) error {
 		"directory", dir,
 	)
 
-	for {
+	return w.run(ctx, configPath, watcher.Events, watcher.Errors)
+}
+
+func (w *Watcher) run(
+	ctx context.Context,
+	configPath string,
+	events <-chan fsnotify.Event,
+	watchErrors <-chan error,
+) error {
+	var debounce *time.Timer
+	var debounceC <-chan time.Time
+	defer func() {
+		if debounce != nil {
+			debounce.Stop()
+		}
+	}()
+
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			if debounce != nil {
-				debounce.Stop()
-			}
 			return nil
 
-		case event, ok := <-watcher.Events:
+		case event, ok := <-events:
 			if !ok {
 				return nil
 			}
@@ -88,14 +103,9 @@ func (w *Watcher) Start(ctx context.Context) error {
 		case <-debounceC:
 			debounceC = nil
 
-			if err := w.manager.Reload(); err != nil {
-				w.logger.Error(
-					"failed to reload configuration",
-					"error", err,
-				)
-			}
+			w.dispatchReload(ctx)
 
-		case err, ok := <-watcher.Errors:
+		case err, ok := <-watchErrors:
 			if !ok {
 				return nil
 			}
@@ -105,5 +115,16 @@ func (w *Watcher) Start(ctx context.Context) error {
 				"error", err,
 			)
 		}
+	}
+	return nil
+}
+
+func (w *Watcher) dispatchReload(ctx context.Context) {
+	// The debounce timer and cancellation can both be ready in select.
+	if ctx.Err() != nil {
+		return
+	}
+	if err := w.manager.Reload(); err != nil {
+		w.logger.Error("failed to reload configuration", "error", err)
 	}
 }

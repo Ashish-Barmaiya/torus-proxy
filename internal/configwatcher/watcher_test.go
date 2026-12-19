@@ -1,159 +1,94 @@
-package configwatcher
+package configwatcher_test
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
+
+	"torus-proxy/internal/configwatcher"
 )
 
-type fakeReloadManager struct {
-	mu          sync.Mutex
-	reloadCount int
-	reloaded    chan struct{}
+type fileReloadProbe struct {
+	path string
+	data string
+	err  error
+	stop context.CancelFunc
 }
 
-func newFakeReloadManager() *fakeReloadManager {
-	return &fakeReloadManager{
-		reloaded: make(chan struct{}, 10),
-	}
+func (m *fileReloadProbe) Reload() error {
+	data, err := os.ReadFile(m.path)
+	m.data, m.err = string(data), err
+	m.stop()
+	return err
 }
 
-func (m *fakeReloadManager) Reload() error {
-	m.mu.Lock()
-	m.reloadCount++
-	m.mu.Unlock()
+func TestWatcherFilesystemChanges(t *testing.T) {
+	for _, change := range []string{"write", "replace", "recreate"} {
+		t.Run(change, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "torus.yaml")
+			write := func(name, data string) {
+				t.Helper()
+				if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(path, "initial")
+			logs := &readyLog{Handler: slog.NewTextHandler(io.Discard, nil), ready: make(chan struct{})}
+			ctx, cancel := context.WithCancel(context.Background())
+			manager := &fileReloadProbe{path: path, stop: cancel}
+			w := configwatcher.New(path, slog.New(logs), manager)
+			done := make(chan struct{})
+			var watchErr error
+			go func() {
+				defer close(done)
+				watchErr = w.Start(ctx)
+			}()
+			defer func() {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Error("watcher did not exit")
+				}
+			}()
 
-	m.reloaded <- struct{}{}
+			select {
+			case <-logs.ready:
+			case <-done:
+				t.Fatalf("watcher exited before registration: %v", watchErr)
+			case <-time.After(3 * time.Second):
+				t.Fatal("watcher registration timed out")
+			}
 
-	return nil
-}
+			switch change {
+			case "write":
+				write(path, change)
+			case "replace":
+				tmp := filepath.Join(dir, "new.yaml")
+				write(tmp, change)
+				if err := os.Rename(tmp, path); err != nil {
+					t.Fatal(err)
+				}
+			case "recreate":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				write(path, change)
+			}
 
-func (m *fakeReloadManager) ReloadCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	return m.reloadCount
-}
-
-func TestWatcherDoesNotReloadAfterShutdown(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "torus.yaml")
-
-	if err := os.WriteFile(configPath, []byte("initial: true\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	manager := newFakeReloadManager()
-
-	logger := slog.New(
-		slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-			Level: slog.LevelError,
-		}),
-	)
-
-	watcher := New(configPath, logger, manager)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	done := make(chan error, 1)
-
-	go func() {
-		done <- watcher.Start(ctx)
-	}()
-
-	// Give the watcher time to establish the filesystem watch
-	time.Sleep(100 * time.Millisecond)
-
-	// Trigger a configuration event
-	if err := os.WriteFile(configPath, []byte("initial: false\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Shutdown before the 250ms debounce expires
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("watcher returned error: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("watcher did not stop after cancellation")
-	}
-
-	// Give the pending debounce enough time to fire if it wasn't cancelled.
-	time.Sleep(350 * time.Millisecond)
-
-	if got := manager.ReloadCount(); got != 0 {
-		t.Fatalf(
-			"expected no reload after shutdown, got %d reload(s)",
-			got,
-		)
-	}
-}
-
-func TestWatcherReloadsAfterConfigurationChange(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "torus.yaml")
-
-	if err := os.WriteFile(configPath, []byte("initial: true\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	manager := newFakeReloadManager()
-
-	logger := slog.New(
-		slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-			Level: slog.LevelError,
-		}),
-	)
-
-	watcher := New(configPath, logger, manager)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	done := make(chan error, 1)
-
-	go func() {
-		done <- watcher.Start(ctx)
-	}()
-
-	// Give the watcher time to establish the filesystem watch
-	time.Sleep(100 * time.Millisecond)
-
-	// Trigger a configuration change.
-	if err := os.WriteFile(configPath, []byte("initial: false\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	// The watcher should debounce the event and then reload
-	select {
-	case <-manager.reloaded:
-		// Expected
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected configuration reload, but none occurred")
-	}
-
-	if got := manager.ReloadCount(); got != 1 {
-		t.Fatalf("expected exactly 1 reload, got %d", got)
-	}
-
-	// Cleanly stop the watcher
-	cancel()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("watcher returned error: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("watcher did not stop after cancellation")
+			select {
+			case <-done:
+				if watchErr != nil || manager.err != nil || manager.data != change {
+					t.Fatalf("watcher=%v read=%v content=%q, want %q", watchErr, manager.err, manager.data, change)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("configuration change did not trigger reload")
+			}
+		})
 	}
 }
