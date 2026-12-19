@@ -2,7 +2,6 @@ package health
 
 import (
 	"context"
-	"log"
 	"log/slog"
 	"time"
 )
@@ -17,7 +16,10 @@ type WorkerGroup interface {
 	DoneWorker()
 }
 
-// Prober runs a checker periodically
+const restartDelay = 2 * time.Second
+
+// StartProber registers one worker for the lifetime of the prober.
+// A panic restarts the probe loop inside the same worker.
 func StartProber(
 	ctx context.Context,
 	workers WorkerGroup,
@@ -28,59 +30,86 @@ func StartProber(
 	onUnhealthy func(),
 	logger *slog.Logger,
 ) {
-	// Register this goroutine
-	workers.AddWorker()
+	if logger == nil {
+		logger = slog.Default()
+	}
 
+	workers.AddWorker()
 	go func() {
-		// Unregister this goroutine
 		defer workers.DoneWorker()
 
-		// Primary recovery
-		defer func() {
-			if r := recover(); r != nil {
-
-				// Secondary recovery -> this catches a crash happening during the recovery process itself
-				defer func() {
-					if secondaryErr := recover(); secondaryErr != nil {
-						log.Printf("[CRITICAL SYSTEM FAULT] Health check supervisor crashed completely: %v. Halted health check.", secondaryErr)
-					}
-				}()
-
-				log.Printf("[HEALTH CRASH ALERT] Worker panicked: %v. Restarting worker...", r)
-				select {
-				case <-time.After(2 * time.Second):
-					// Don't restart if this runtime has already been shut down.
-					if ctx.Err() == nil {
-						StartProber(ctx, workers, checker, interval, timeout, onHealthy, onUnhealthy, logger) // restrat the prober
-					}
-				case <-ctx.Done():
-					// Runtime is shutting down; do not restart.
-					return
-				}
-
-			}
-		}()
-
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				probeCtx, cancel := context.WithTimeout(ctx, timeout)
-				err := checker.Check(probeCtx)
-				cancel()
-
-				if err == nil {
-					onHealthy()
-					logger.Debug("health check passed", "checker", checker)
-				} else {
-					onUnhealthy()
-					logger.Warn("health check failed", "checker", checker.Target(), "error", err)
-				}
-			case <-ctx.Done():
+		for ctx.Err() == nil {
+			fault := runProbeLoop(ctx, checker, interval, timeout, onHealthy, onUnhealthy, logger)
+			if fault == nil || ctx.Err() != nil {
 				return
+			}
+
+			reportProbePanic(logger, fault)
+			timer := time.NewTimer(restartDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
 			}
 		}
 	}()
+}
+
+// runProbeLoop returns nil on cancellation and the recovered value on panic.
+// Each restart creates a fresh ticker, preserving the initial probe delay.
+func runProbeLoop(
+	ctx context.Context,
+	checker Checker,
+	interval time.Duration,
+	timeout time.Duration,
+	onHealthy func(),
+	onUnhealthy func(),
+	logger *slog.Logger,
+) (fault any) {
+	defer func() {
+		fault = recover()
+	}()
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				return nil
+			}
+
+			err := checkWithTimeout(ctx, checker, timeout)
+			// A retiring runtime must ignore the result of an interrupted check.
+			// An individual probe deadline still counts as a failure.
+			if ctx.Err() != nil {
+				return nil
+			}
+
+			if err != nil {
+				onUnhealthy()
+				logger.Warn("health check failed", "checker", checker.Target(), "error", err)
+				continue
+			}
+
+			onHealthy()
+			logger.Debug("health check passed", "checker", checker)
+		}
+	}
+}
+
+func checkWithTimeout(ctx context.Context, checker Checker, timeout time.Duration) error {
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return checker.Check(probeCtx)
+}
+
+// A faulty logging handler must not take down the worker during recovery.
+func reportProbePanic(logger *slog.Logger, fault any) {
+	defer func() { _ = recover() }()
+	logger.Error("health worker panicked", "panic", fault, "restart_delay", restartDelay)
 }

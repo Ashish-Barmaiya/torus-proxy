@@ -10,14 +10,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
 	"torus-proxy/internal/health"
 )
-
-type mockWorkerGroup struct{}
-
-func (mockWorkerGroup) AddWorker()  {}
-func (mockWorkerGroup) DoneWorker() {}
 
 var testLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -61,184 +58,229 @@ func TestHTTPChecker_Unhealthy(t *testing.T) {
 	}
 }
 
-type MockChecker struct {
-	mu              sync.Mutex
-	errToReturn     error
-	shouldPanic     bool
-	shouldSecondary bool
-	checkCount      atomic.Int32
+type probeFunc func(context.Context) error
+
+func (f probeFunc) Check(ctx context.Context) error { return f(ctx) }
+func (probeFunc) Target() string                    { return "test-backend" }
+
+type workerCounts struct {
+	added atomic.Int32
+	done  atomic.Int32
 }
 
-// Setter to set error
-func (m *MockChecker) SetError(err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.errToReturn = err
-}
+func (w *workerCounts) AddWorker()  { w.added.Add(1) }
+func (w *workerCounts) DoneWorker() { w.done.Add(1) }
 
-// Setter to set panic
-func (m *MockChecker) SetPanic(panicState bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.shouldPanic = panicState
-}
+const (
+	probeInterval = 10 * time.Second
+	probeTimeout  = time.Second
+)
 
-// Setter to set secondary panic
-func (m *MockChecker) SetSecondaryPanic(secondaryState bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.shouldSecondary = secondaryState
-}
-
-func (m *MockChecker) Check(ctx context.Context) error {
-	m.checkCount.Add(1)
-
-	m.mu.Lock()
-	panicState := m.shouldPanic
-	errState := m.errToReturn
-	m.mu.Unlock()
-
-	if panicState {
-		panic("primary network driver failure")
-	}
-	return errState
-}
-
-func (m *MockChecker) String() string {
-	m.mu.Lock()
-	secondaryState := m.shouldSecondary
-	m.mu.Unlock()
-
-	if secondaryState {
-		panic("secondary nested fault during string formatting")
-	}
-	return "MockChecker"
-}
-
-func (m *MockChecker) Target() string {
-	return "MockChecker"
-}
-
-// The Lifecycle Test (Success -> Failure -> Auto-Recovery)
-func TestStartProber_Lifecycle(t *testing.T) {
+// All callers run inside synctest.Test. Wait for the worker to install its
+// ticker before advancing virtual time, then join it on every test exit.
+func startTestProber(
+	t *testing.T,
+	check probeFunc,
+	healthy, unhealthy func(),
+	logger *slog.Logger,
+) context.CancelFunc {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	workers := mockWorkerGroup{}
-	mock := &MockChecker{}
-
-	var healthyCount atomic.Int32
-	var unhealthyCount atomic.Int32
-
-	health.StartProber(
-		ctx,
-		workers,
-		mock,
-		10*time.Millisecond,
-		2*time.Millisecond,
-		func() { healthyCount.Add(1) },
-		func() { unhealthyCount.Add(1) },
-		testLogger,
-	)
-
-	// Verify Success
-	time.Sleep(45 * time.Millisecond)
-
-	if healthyCount.Load() == 0 {
-		t.Fatal("Expected onHealthy callbacks to fire, but got 0")
-	}
-
-	// Verify Failure
-	mock.SetError(errors.New("backend timeout connection refused"))
-	currentHealthySnapshot := healthyCount.Load()
-
-	time.Sleep(35 * time.Millisecond)
-
-	if unhealthyCount.Load() == 0 {
-		t.Fatal("Expected onUnhealthy callbacks to fire after backend failure, but got 0")
-	}
-	if healthyCount.Load() != currentHealthySnapshot {
-		t.Fatal("onHealthy callback shouldn't keep incrementing while the backend is broken")
-	}
-
-	// Verify Auto-Recovery
-	mock.SetError(nil)
-	recovered := false
-	baselineHealthy := healthyCount.Load()
-
-	for i := 0; i < 20; i++ {
-		if healthyCount.Load() > baselineHealthy {
-			recovered = true
-			break
+	w := new(workerCounts)
+	stop := func() {
+		t.Helper()
+		cancel()
+		synctest.Wait()
+		if added, done := w.added.Load(), w.done.Load(); added != 1 || done != 1 {
+			t.Errorf("worker registrations = %d, completions = %d, want 1 each", added, done)
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
-
-	if !recovered {
-		t.Fatal("Expected prober to recover")
-	}
-
-	time.Sleep(20 * time.Millisecond)
+	health.StartProber(ctx, w, check, probeInterval, probeTimeout, healthy, unhealthy, logger)
+	synctest.Wait()
+	return stop
 }
 
-// Self-Healing Test (Primary Panic -> Recover -> Resurrect)
-func TestStartProber_PrimaryPanicRecovery(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func advance(d time.Duration) {
+	time.Sleep(d)
+	synctest.Wait()
+}
 
-	workers := mockWorkerGroup{}
-	mock := &MockChecker{}
-	mock.SetPanic(true)
+func TestStartProber_Lifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var checks int
+		var mu sync.Mutex
+		var results string
+		record := func(event string) {
+			mu.Lock()
+			results += event
+			mu.Unlock()
+		}
 
-	var unhealthyCount atomic.Int32
+		stop := startTestProber(t, func(context.Context) error {
+			checks++
+			if checks == 2 {
+				return errors.New("connection refused")
+			}
+			return nil
+		}, func() { record("H") }, func() { record("U") }, testLogger)
+		defer stop()
 
-	health.StartProber(
-		ctx,
-		workers,
-		mock,
-		10*time.Millisecond,
-		2*time.Millisecond,
-		func() {},
-		func() { unhealthyCount.Add(1) },
-		testLogger,
-	)
+		for _, want := range []string{"H", "HU", "HUH"} {
+			advance(probeInterval)
+			mu.Lock()
+			got := results
+			mu.Unlock()
+			if got != want {
+				t.Fatalf("callback history = %q, want %q", got, want)
+			}
+		}
+	})
+}
 
-	time.Sleep(50 * time.Millisecond)
+func TestStartProber_CancelBeforeFirstTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		stop := startTestProber(t, func(context.Context) error {
+			calls++
+			return nil
+		}, func() {}, func() {}, testLogger)
+		stop()
+		advance(2 * probeInterval)
+		if calls != 0 {
+			t.Fatalf("checks after cancellation = %d", calls)
+		}
+	})
+}
 
-	// Panic switch off
-	mock.SetPanic(false)
+func TestStartProber_CancelDuringCheck(t *testing.T) {
+	for _, result := range []string{"error", "success"} {
+		t.Run(result, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var checks, callbacks int
+				record := func() { callbacks++ }
+				stop := startTestProber(t, func(ctx context.Context) error {
+					checks++
+					<-ctx.Done()
+					if result == "success" {
+						return nil
+					}
+					return ctx.Err()
+				}, record, record, testLogger)
 
-	time.Sleep(2200 * time.Millisecond)
-
-	// Verify resurrection
-	if mock.checkCount.Load() <= 1 {
-		t.Fatalf("Self-healing failed. Expected checkCount to grow past 1 after resurrection, got %d", mock.checkCount.Load())
+				advance(probeInterval)
+				stop()
+				if checks != 1 || callbacks != 0 {
+					t.Fatalf("checks = %d, callbacks = %d, want 1 and 0", checks, callbacks)
+				}
+			})
+		})
 	}
 }
 
-// Secondary Fault Isolation Test (Primary Panic -> Secondary Panic on Recovery -> Goroutine Halted)
-func TestStartProber_SecondaryFaultIsolation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func TestStartProber_ProbeDeadlineCountsAsFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var healthy, unhealthy int
+		stop := startTestProber(t, func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}, func() { healthy++ }, func() { unhealthy++ }, testLogger)
+		defer stop()
+		advance(probeInterval + probeTimeout)
+		if healthy != 0 || unhealthy != 1 {
+			t.Fatalf("healthy = %d, unhealthy = %d, want 0 and 1", healthy, unhealthy)
+		}
+	})
+}
 
-	workers := mockWorkerGroup{}
+func TestStartProber_CancelDuringBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		var probe context.Context
+		stop := startTestProber(t, func(ctx context.Context) error {
+			calls++
+			probe = ctx
+			panic("checker failure")
+		}, func() {}, func() {}, testLogger)
+		advance(probeInterval)
+		// Inspect before parent cancellation or the probe's own deadline.
+		if probe == nil || probe.Err() != context.Canceled {
+			t.Error("panic did not immediately cancel the probe context")
+		}
+		stop()
+		advance(3 * probeInterval)
+		if calls != 1 {
+			t.Fatalf("probe count = %d, want 1", calls)
+		}
+	})
+}
 
-	// This triggers a primary panic on Check() and secondary panic on String()
-	mock := &MockChecker{}
-	mock.SetPanic(true)
-	mock.SetSecondaryPanic(true)
+// Only error-level panic reports fail. Ordinary health logging still works.
+type failingRecoveryHandler struct {
+	slog.Handler
+	faults atomic.Int32
+}
 
-	health.StartProber(
-		ctx,
-		workers,
-		mock,
-		10*time.Millisecond,
-		2*time.Millisecond,
-		func() {},
-		func() {},
-		testLogger,
-	)
+func (h *failingRecoveryHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelError {
+		h.faults.Add(1)
+		panic("logging failed during recovery")
+	}
+	return h.Handler.Handle(ctx, r)
+}
 
-	time.Sleep(50 * time.Millisecond)
-	t.Log("System survived secondary recovery fault sequence successfully.")
+func TestStartProber_Recovery(t *testing.T) {
+	for _, source := range []string{"checker", "healthy", "unhealthy", "recovery_log"} {
+		t.Run(source, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logger := testLogger
+				handler := &failingRecoveryHandler{Handler: testLogger.Handler()}
+				if source == "recovery_log" {
+					logger = slog.New(handler)
+				}
+
+				var attempts, panics, successes atomic.Int32
+				fail := func() {
+					panics.Add(1)
+					panic(source)
+				}
+				stop := startTestProber(t, func(context.Context) error {
+					if attempts.Add(1) <= 2 {
+						switch source {
+						case "checker", "recovery_log":
+							fail()
+						case "unhealthy":
+							return errors.New("probe failed")
+						}
+					}
+					return nil
+				}, func() {
+					if source == "healthy" && attempts.Load() <= 2 {
+						fail()
+					}
+					successes.Add(1)
+				}, fail, logger)
+				defer stop()
+
+				advance(probeInterval)
+				for i := int32(1); i <= 2; i++ {
+					a, p, completed := attempts.Load(), panics.Load(), successes.Load()
+					if a != i || p != i || completed != 0 {
+						t.Fatalf("attempts=%d panics=%d successes=%d at failure %d", a, p, completed, i)
+					}
+					advance(2 * time.Second)
+					if attempts.Load() != i {
+						t.Fatal("probe ran during restart delay")
+					}
+					advance(probeInterval)
+				}
+				a, completed := attempts.Load(), successes.Load()
+				if a != 3 || completed != 1 {
+					t.Fatalf("attempts = %d, successes = %d, want 3 and 1", a, completed)
+				}
+				if source == "recovery_log" && handler.faults.Load() != 2 {
+					t.Fatalf("recovery logging panics = %d, want 2", handler.faults.Load())
+				}
+			})
+		})
+	}
 }
