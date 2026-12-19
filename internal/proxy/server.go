@@ -926,8 +926,11 @@ func (s *Server) handleServeError(
 	if ownsCleanup {
 		// Serve has returned. Close any remaining active connections,
 		// cancel request contexts, and retire the runtime.
+		var cleanupErr error
 		if srv != nil {
-			_ = srv.Close()
+			if err := srv.Close(); err != nil {
+				cleanupErr = fmt.Errorf("close HTTP server after Serve failure: %w", err)
+			}
 		}
 
 		if forceCancel != nil {
@@ -936,7 +939,9 @@ func (s *Server) handleServeError(
 
 		s.retireRuntimes(publication)
 
-		s.completeShutdown(nil)
+		// Start reports the serving failure. Shutdown reports cleanup
+		// separately so the application can join both results once.
+		s.completeShutdown(cleanupErr)
 	}
 
 	if errors.Is(serveErr, http.ErrServerClosed) {
