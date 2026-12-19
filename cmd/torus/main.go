@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
+
 	"torus-proxy/internal/configwatcher"
 	"torus-proxy/internal/observability"
 	"torus-proxy/internal/proxy"
@@ -15,125 +20,149 @@ import (
 )
 
 func main() {
-	// Structured JSON logger
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
-	}))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
 
-	configPath := flag.String(
-		"config",
-		"torus.yaml",
-		"Path to configuration file",
-	)
-	flag.Parse()
-
-	tracingShutdown, err := observability.InitializeTracing(context.Background())
-	if err != nil {
-		logger.Error("failed to initialize tracing", "error", err)
-		os.Exit(1)
+func run(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("torus", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	path := flags.String("config", "torus.yaml", "Path to configuration file")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
 	}
 
-	shutdownTracing := func() {
-		shutdownCtx, cancel := context.WithTimeout(
-			context.Background(),
-			5*time.Second,
-		)
-		defer cancel()
-
-		if err := tracingShutdown(shutdownCtx); err != nil {
-			logger.Error("failed to shutdown tracing", "error", err)
-		}
-	}
-
-	// Build runtime manager
-	manager := reload.NewManager(
-		*configPath,
-		logger,
-	)
-
-	// Build initial runtime
-	rt, err := manager.BuildInitialRuntime()
-	if err != nil {
-		logger.Error("failed to build initial runtime", "error", err)
-		shutdownTracing()
-		os.Exit(1)
-	}
-
-	rootCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Create the proxy and transfer initial runtime ownership.
-	server, err := proxy.NewServer(rt, logger)
-	if err != nil {
-		logger.Error(
-			"failed to create proxy server",
-			"error", err,
-		)
-
-		// Dispose of the runtime only if it remains unclaimed.
-		if discardErr := rt.Discard(); discardErr != nil {
-			logger.Error(
-				"failed to discard initial runtime",
-				"error", discardErr,
-			)
-		}
-
-		cancel()
-		shutdownTracing()
-		os.Exit(1)
-	}
-
-	manager.SetServer(server)
-
-	go func() {
-		logger.Info("Torus is running", "addr", rt.Addr)
-		if err := server.Start(rt.Addr); err != nil {
-			logger.Error("server stopped", "error", err)
-			cancel()
-			shutdownTracing()
-			os.Exit(1)
-		}
-	}()
-
-	// Create and start config watcher
-	watcher := configwatcher.New(
-		*configPath,
-		logger,
-		manager,
-	)
-
-	go func() {
-		if err := watcher.Start(rootCtx); err != nil {
-			logger.Error(
-				"configuration watcher stopped",
-				"error", err,
-			)
-		}
-	}()
-
-	// This ctx is cancelled on SIGINT or SIGTERM
-	signalCtx, stop := signal.NotifyContext(
-		rootCtx,
-		syscall.SIGINT,
-		syscall.SIGTERM,
-	)
+	logger := slog.New(slog.NewJSONHandler(stdout, nil))
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	stop := sync.OnceFunc(stopSignals)
 	defer stop()
 
-	<-signalCtx.Done()
-	logger.Info("received shutdown signal", "signal", signalCtx.Err())
+	// Restore normal signal handling after the first shutdown request.
+	unregister := context.AfterFunc(ctx, stop)
+	defer unregister()
 
-	// Cancel root ctx
-	cancel()
+	err := withTracing(ctx, observability.InitializeTracing, func(ctx context.Context) error {
+		return runApplication(ctx, *path, logger)
+	})
+	if err != nil {
+		logger.Error("Torus failed", "error", err)
+		return 1
+	}
+	logger.Info("Torus shutdown complete")
+	return 0
+}
 
-	// Shutdown server with timeout
-	shutdownTimeout := 25 * time.Second
-	if err := server.Shutdown(shutdownTimeout); err != nil {
-		logger.Error("failed to shutdown server gracefully", "error", err)
-		shutdownTracing()
-		os.Exit(1)
+func withTracing(
+	ctx context.Context,
+	initialize func(context.Context) (func(context.Context) error, error),
+	application func(context.Context) error,
+) (err error) {
+	shutdown, err := initialize(ctx)
+	if err != nil {
+		return fmt.Errorf("initialize tracing: %w", err)
+	}
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if flushErr := shutdown(flushCtx); flushErr != nil {
+			err = errors.Join(err, fmt.Errorf("shutdown tracing: %w", flushErr))
+		}
+	}()
+	return application(ctx)
+}
+
+func runApplication(ctx context.Context, path string, logger *slog.Logger) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	manager := reload.NewManager(path, logger)
+	rt, err := manager.BuildInitialRuntime()
+	if err != nil {
+		return fmt.Errorf("build initial runtime: %w", err)
+	}
+	if ctx.Err() != nil {
+		return rt.Discard()
 	}
 
-	shutdownTracing()
-	logger.Info("Server shutdown complete")
-	os.Exit(0)
+	server, err := proxy.NewServer(rt, logger)
+	if err != nil {
+		return errors.Join(fmt.Errorf("create proxy server: %w", err), rt.Discard())
+	}
+	manager.SetServer(server)
+	watcher := configwatcher.New(path, logger, manager)
+
+	return supervise(ctx, func() error {
+		return server.Start(rt.Addr)
+	}, func(ctx context.Context) error {
+		if _, err := server.WaitStarted(); err != nil {
+			// Start reports the underlying error. Avoid reporting a watcher failure.
+			<-ctx.Done()
+			return nil
+		}
+		return watcher.Start(ctx)
+	}, server.Shutdown)
+}
+
+// supervise owns termination. Each goroutine writes its result before closing
+// its done channel. Read both results only after joining both goroutines.
+func supervise(
+	ctx context.Context,
+	start func() error,
+	watch func(context.Context) error,
+	shutdown func(time.Duration) error,
+) error {
+	if ctx.Err() != nil {
+		return shutdown(25 * time.Second)
+	}
+	serviceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var serveErr, watchErr error
+	serverDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		serveErr = start()
+		// Shutdown can win before the Start goroutine gets scheduled.
+		if serviceCtx.Err() != nil {
+			if serveErr == proxy.ErrServerStopped || serveErr == proxy.ErrServerShuttingDown {
+				serveErr = nil
+			}
+		} else if serveErr == nil {
+			serveErr = errors.New("server exited unexpectedly")
+		}
+	}()
+	go func() {
+		defer close(watcherDone)
+		watchErr = watch(serviceCtx)
+		if watchErr == nil && serviceCtx.Err() == nil {
+			watchErr = errors.New("configuration watcher exited unexpectedly")
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+	case <-serverDone:
+	case <-watcherDone:
+	}
+
+	// An active reload may be waiting for requests that only Shutdown can
+	// cancel. Initiate the drain before waiting for the watcher to return.
+	cancel()
+	shutdownErr := shutdown(25 * time.Second)
+	<-serverDone
+	<-watcherDone
+
+	if serveErr != nil {
+		serveErr = fmt.Errorf("serve proxy: %w", serveErr)
+	}
+	if watchErr != nil {
+		watchErr = fmt.Errorf("watch configuration: %w", watchErr)
+	}
+	if shutdownErr != nil {
+		shutdownErr = fmt.Errorf("shutdown proxy: %w", shutdownErr)
+	}
+	return errors.Join(serveErr, watchErr, shutdownErr)
 }
