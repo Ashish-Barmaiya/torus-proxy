@@ -59,8 +59,16 @@ func withTracing(
 	initialize func(context.Context) (func(context.Context) error, error),
 	application func(context.Context) error,
 ) (err error) {
+	if ctx.Err() == context.Canceled {
+		return nil
+	}
 	shutdown, err := initialize(ctx)
 	if err != nil {
+		// Only a bare cancellation with a cancelled process context
+		// is treated as shutdown. Preserve joined errors and exporter failures.
+		if err == context.Canceled && ctx.Err() == context.Canceled {
+			return nil
+		}
 		return fmt.Errorf("initialize tracing: %w", err)
 	}
 	defer func() {
@@ -70,6 +78,9 @@ func withTracing(
 			err = errors.Join(err, fmt.Errorf("shutdown tracing: %w", flushErr))
 		}
 	}()
+	if ctx.Err() == context.Canceled {
+		return nil
+	}
 	return application(ctx)
 }
 
@@ -93,15 +104,29 @@ func runApplication(ctx context.Context, path string, logger *slog.Logger) error
 	manager.SetServer(server)
 	watcher := configwatcher.New(path, logger, manager)
 
+	return serveApplication(ctx, server, rt.Addr, watcher.Start)
+}
+
+// serveApplication takes responsibility for shutting down a newly created
+// server, including when cancellation wins before Start runs.
+func serveApplication(
+	ctx context.Context,
+	server *proxy.Server,
+	addr string,
+	watch func(context.Context) error,
+) error {
 	return supervise(ctx, func() error {
-		return server.Start(rt.Addr)
+		return server.Start(addr)
 	}, func(ctx context.Context) error {
 		if _, err := server.WaitStarted(); err != nil {
 			// Start reports the underlying error. Avoid reporting a watcher failure.
 			<-ctx.Done()
 			return nil
 		}
-		return watcher.Start(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		return watch(ctx)
 	}, server.Shutdown)
 }
 
