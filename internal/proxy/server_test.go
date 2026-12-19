@@ -2498,9 +2498,6 @@ func TestServerStart_UnexpectedServeFailureRacesWithShutdown(t *testing.T) {
 }
 
 func TestServerShutdown_ForcedCloseAfterSecondTimeout(t *testing.T) {
-	firstErr := errors.New("first graceful shutdown failed")
-	secondErr := errors.New("second graceful shutdown failed")
-
 	gracefulCalls := 0
 	closeCalls := 0
 	forceCancelCalls := 0
@@ -2514,6 +2511,13 @@ func TestServerShutdown_ForcedCloseAfterSecondTimeout(t *testing.T) {
 		false,
 		func() {
 			runtimeStopCalls++
+
+			if closeCalls != 1 {
+				t.Errorf(
+					"runtime retired before forced close: close calls = %d",
+					closeCalls,
+				)
+			}
 		},
 	)
 
@@ -2521,6 +2525,17 @@ func TestServerShutdown_ForcedCloseAfterSecondTimeout(t *testing.T) {
 
 	server.forceCancel = func() {
 		forceCancelCalls++
+
+		if gracefulCalls != 1 {
+			t.Errorf(
+				"forceCancel called after %d graceful attempts, want 1",
+				gracefulCalls,
+			)
+		}
+
+		if closeCalls != 0 {
+			t.Error("forceCancel called after forced close")
+		}
 	}
 
 	deps := serverShutdownDeps{
@@ -2530,26 +2545,80 @@ func TestServerShutdown_ForcedCloseAfterSecondTimeout(t *testing.T) {
 		) error {
 			gracefulCalls++
 
-			if gracefulCalls == 1 {
-				return firstErr
+			if _, ok := ctx.Deadline(); !ok {
+				t.Error("graceful shutdown context has no deadline")
 			}
 
-			return secondErr
+			switch gracefulCalls {
+			case 1:
+				// Simulate expiration of the initial graceful
+				// shutdown deadline.
+				if forceCancelCalls != 0 {
+					t.Error("requests cancelled before first drain")
+				}
+
+			case 2:
+				// The second drain must happen after active
+				// request contexts have been cancelled.
+				if forceCancelCalls != 1 {
+					t.Errorf(
+						"forceCancel calls before second drain = %d, want 1",
+						forceCancelCalls,
+					)
+				}
+
+			default:
+				t.Errorf(
+					"unexpected graceful shutdown attempt %d",
+					gracefulCalls,
+				)
+			}
+
+			if closeCalls != 0 {
+				t.Error("forced close occurred before drain completed")
+			}
+
+			if runtimeStopCalls != 0 {
+				t.Error("runtime retired before HTTP drain completed")
+			}
+
+			return context.DeadlineExceeded
 		},
+
 		close: func(srv *http.Server) error {
 			closeCalls++
+
+			if gracefulCalls != 2 {
+				t.Errorf(
+					"forced close after %d graceful attempts, want 2",
+					gracefulCalls,
+				)
+			}
+
+			if forceCancelCalls != 1 {
+				t.Errorf(
+					"forceCancel calls before forced close = %d, want 1",
+					forceCancelCalls,
+				)
+			}
+
+			if runtimeStopCalls != 0 {
+				t.Error("runtime retired before forced close")
+			}
+
 			return nil
 		},
 	}
 
 	err := server.shutdown(time.Second, deps)
 
-	if !errors.Is(err, secondErr) {
-		t.Fatalf("Shutdown error = %v, want second graceful error", err)
-	}
-
-	if errors.Is(err, firstErr) {
-		t.Fatalf("Shutdown error unexpectedly contains first error: %v", err)
+	// Both graceful attempts expired. A successful forced close
+	// must still preserve the second shutdown deadline failure.
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf(
+			"Shutdown error = %v, want context.DeadlineExceeded",
+			err,
+		)
 	}
 
 	if gracefulCalls != 2 {
@@ -2565,7 +2634,7 @@ func TestServerShutdown_ForcedCloseAfterSecondTimeout(t *testing.T) {
 	}
 
 	if runtimeStopCalls != 1 {
-		t.Fatalf("runtime stop calls = %d, want 1", runtimeStopCalls)
+		t.Fatalf("runtime retirement calls = %d, want 1", runtimeStopCalls)
 	}
 
 	if got := serverState(server.state.Load()); got != serverStopped {
@@ -2576,15 +2645,43 @@ func TestServerShutdown_ForcedCloseAfterSecondTimeout(t *testing.T) {
 		t.Fatal("server remained ready after shutdown")
 	}
 
-	if !errors.Is(server.shutdownErr, secondErr) {
-		t.Fatalf("stored shutdown error = %v, want %v", server.shutdownErr, secondErr)
+	if !errors.Is(server.shutdownErr, context.DeadlineExceeded) {
+		t.Fatalf(
+			"stored shutdown error = %v, want context.DeadlineExceeded",
+			server.shutdownErr,
+		)
 	}
 
 	select {
 	case <-server.shutdownDone:
-		// Expected: shutdown completion was published.
+		// Shutdown completion was published.
 	default:
 		t.Fatal("shutdownDone was not closed")
+	}
+
+	// Subsequent callers must receive the same terminal result
+	// without repeating shutdown or runtime retirement.
+	repeatedErr := server.Shutdown(time.Second)
+
+	if repeatedErr != err {
+		t.Fatalf(
+			"repeated Shutdown error = %v, want same error %v",
+			repeatedErr,
+			err,
+		)
+	}
+
+	if gracefulCalls != 2 ||
+		closeCalls != 1 ||
+		forceCancelCalls != 1 ||
+		runtimeStopCalls != 1 {
+		t.Fatalf(
+			"shutdown operations repeated: graceful=%d close=%d cancel=%d retirement=%d",
+			gracefulCalls,
+			closeCalls,
+			forceCancelCalls,
+			runtimeStopCalls,
+		)
 	}
 }
 

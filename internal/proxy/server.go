@@ -646,14 +646,21 @@ func (s *Server) shutdown(
 			return s.completeShutdown(nil)
 		}
 
+		// A bare deadline is the expected escalation signal. A listener
+		// error can disappear on retry once the listener is unregistered.
+		// Preserve it, including errors joined with a deadline.
+		var drainErr error
+		if err != context.DeadlineExceeded {
+			drainErr = fmt.Errorf("initial HTTP shutdown: %w", err)
+		}
+
 		if s.logger != nil {
 			s.logger.Warn(
-				"graceful shutdown deadline exceeded; cancelling pending requests",
+				"graceful shutdown failed; cancelling pending requests",
 				"error", err,
 			)
 		}
 
-		// Graceful shutdown did not finish in time.
 		// Cancel request contexts to encourage active handlers
 		// and upstream requests to terminate.
 		if forceCancel != nil {
@@ -677,7 +684,7 @@ func (s *Server) shutdown(
 				s.logger.Info("forced graceful shutdown complete")
 			}
 
-			return s.completeShutdown(nil)
+			return s.completeShutdown(drainErr)
 		}
 
 		// The second graceful attempt also failed.
@@ -706,10 +713,13 @@ func (s *Server) shutdown(
 		// Preserve the graceful-shutdown failure. If force-closing
 		// connections also failed, report both errors.
 		finalErr := err2
+		if drainErr != nil {
+			finalErr = errors.Join(drainErr, err2)
+		}
 
 		if closeErr != nil {
 			finalErr = errors.Join(
-				err2,
+				finalErr,
 				fmt.Errorf("force-close HTTP server: %w", closeErr),
 			)
 		}
