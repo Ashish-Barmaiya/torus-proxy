@@ -43,15 +43,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	unregister := context.AfterFunc(ctx, stop)
 	defer unregister()
 
+	report := &shutdownReport{logger: logger}
+	ctx = context.WithValue(ctx, shutdownReportKey{}, report)
 	err := withTracing(ctx, observability.InitializeTracing, func(ctx context.Context) error {
 		return runApplication(ctx, *path, logger)
 	})
-	if err != nil {
-		logger.Error("Torus failed", "error", err)
-		return 1
-	}
-	logger.Info("Torus shutdown complete")
-	return 0
+	return report.finish(err)
 }
 
 func withTracing(
@@ -72,9 +69,16 @@ func withTracing(
 		return fmt.Errorf("initialize tracing: %w", err)
 	}
 	defer func() {
+		report := reportFrom(ctx)
+		started := time.Now()
 		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if flushErr := shutdown(flushCtx); flushErr != nil {
+		flushErr := shutdown(flushCtx)
+		if report != nil {
+			report.flushMS = time.Since(started).Milliseconds()
+			report.flushed = true
+		}
+		if flushErr != nil {
 			err = errors.Join(err, fmt.Errorf("shutdown tracing: %w", flushErr))
 		}
 	}()
@@ -153,7 +157,9 @@ func supervise(
 	watch func(context.Context) error,
 	shutdown func(time.Duration) error,
 ) error {
+	report := reportFrom(ctx)
 	if ctx.Err() != nil {
+		report.begin("signal")
 		return shutdown(25 * time.Second)
 	}
 	serviceCtx, cancel := context.WithCancel(ctx)
@@ -182,18 +188,28 @@ func supervise(
 		}
 	}()
 
+	// Record what the supervisor observed. A signal may also have
+	// released the watcher before select chose its completion channel.
+	var trigger string
 	select {
 	case <-ctx.Done():
+		trigger = "signal"
 	case <-serverDone:
+		trigger = "server_exit"
 	case <-watcherDone:
+		trigger = "watcher_exit"
+		if watchErr == nil && ctx.Err() != nil {
+			trigger = "signal"
+		}
 	}
+	report.begin(trigger)
 
 	// An active reload may be waiting for requests that only Shutdown can
 	// cancel. Initiate the drain before waiting for the watcher to return.
 	cancel()
 	shutdownErr := shutdown(25 * time.Second)
 	<-serverDone
-	<-watcherDone
+	report.joinWatcher(watcherDone)
 
 	if serveErr != nil {
 		serveErr = fmt.Errorf("serve proxy: %w", serveErr)
