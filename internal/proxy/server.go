@@ -633,15 +633,16 @@ func (s *Server) shutdown(
 			timeout,
 		)
 
+		drainStart := time.Now()
 		err := deps.gracefulShutdown(srv, ctx)
 		cancel()
 
 		if err == nil {
-			s.retireRuntimes(rt)
-
 			if s.logger != nil {
-				s.logger.Info("graceful shutdown complete")
+				s.logger.Info("HTTP drain complete", "attempt", 1,
+					"elapsed_ms", time.Since(drainStart).Milliseconds())
 			}
+			s.retireRuntimes(rt)
 
 			return s.completeShutdown(nil)
 		}
@@ -657,6 +658,7 @@ func (s *Server) shutdown(
 		if s.logger != nil {
 			s.logger.Warn(
 				"graceful shutdown failed; cancelling pending requests",
+				"attempt", 1, "elapsed_ms", time.Since(drainStart).Milliseconds(),
 				"error", err,
 			)
 		}
@@ -674,15 +676,16 @@ func (s *Server) shutdown(
 			5*time.Second,
 		)
 
+		drainStart = time.Now()
 		err2 := deps.gracefulShutdown(srv, forcedCtx)
 		forcedCancel()
 
 		if err2 == nil {
-			s.retireRuntimes(rt)
-
 			if s.logger != nil {
-				s.logger.Info("forced graceful shutdown complete")
+				s.logger.Info("HTTP drain complete", "attempt", 2,
+					"elapsed_ms", time.Since(drainStart).Milliseconds())
 			}
+			s.retireRuntimes(rt)
 
 			return s.completeShutdown(drainErr)
 		}
@@ -692,6 +695,7 @@ func (s *Server) shutdown(
 		if s.logger != nil {
 			s.logger.Warn(
 				"forced graceful shutdown failed; closing active connections",
+				"attempt", 2, "elapsed_ms", time.Since(drainStart).Milliseconds(),
 				"error", err2,
 			)
 		}
@@ -830,11 +834,45 @@ func (s *Server) retireRuntimes(publication *publishedRuntime) {
 	s.admissionClosed = true
 	s.runtimeMu.Unlock()
 
+	logger := s.logger
+	var activeMS int64
 	if publication != nil {
-		publication.ownership.Retire()
+		if logger != nil {
+			logger = logger.With("generation", publication.runtime.Generation)
+		}
+		activeMS = measureRetirementWait(logger, "active_runtime", publication.ownership.Retire)
 	}
 
-	s.retirementWG.Wait()
+	// The WaitGroup covers older generations. Its wait time excludes
+	// retirement work that already finished during the active drain.
+	previousMS := measureRetirementWait(s.logger, "previous_runtimes", s.retirementWG.Wait)
+	if logger != nil {
+		logger.Info("runtime retirement complete", "active_ms", activeMS, "previous_ms", previousMS)
+	}
+}
+
+// measureRetirementWait warns once per slow stage. The timer never
+// cancels a worker, retires a runtime or releases a shutdown caller.
+func measureRetirementWait(logger *slog.Logger, stage string, wait func()) int64 {
+	if logger == nil {
+		wait()
+		return 0
+	}
+
+	start := time.Now()
+	logged := make(chan struct{})
+	timer := time.AfterFunc(5*time.Second, func() {
+		defer close(logged)
+		logger.Warn("runtime retirement delayed", "stage", stage,
+			"elapsed_ms", time.Since(start).Milliseconds())
+	})
+	wait()
+	elapsed := time.Since(start).Milliseconds()
+	if !timer.Stop() {
+		// Keep a warning already in progress ahead of the summary.
+		<-logged
+	}
+	return elapsed
 }
 
 // completeShutdown publishes the terminal shutdown result.
