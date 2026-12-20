@@ -150,44 +150,61 @@ func NewServer(
 // the selected upstream backend.
 func (s *Server) httpHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-
-	rec := middleware.NewStatusRecorder(w)
-	w = rec
-
-	// Request admission, runtime selection, and request registration
-	// must occur within the same critical section.
-	s.runtimeMu.RLock()
-
-	if s.admissionClosed {
-		s.runtimeMu.RUnlock()
-
-		http.Error(
-			w,
-			"Service Unavailable",
-			http.StatusServiceUnavailable,
-		)
+	rt := s.acquireRuntime()
+	if rt == nil {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	defer rt.ReleaseRequest()
+	s.proxyRequest(w, r, rt, start)
+}
+
+// acquireRuntime selects and registers a request under the publication lock.
+// The caller must release a non-nil result when the request completes.
+func (s *Server) acquireRuntime() *runtime.Runtime {
+	s.runtimeMu.RLock()
+	defer s.runtimeMu.RUnlock()
 
 	publication := s.runtime.Load()
-
-	if publication == nil {
-		s.runtimeMu.RUnlock()
-
-		http.Error(
-			w,
-			"Service Unavailable",
-			http.StatusServiceUnavailable,
-		)
-		return
+	if s.admissionClosed || publication == nil {
+		return nil
 	}
-
 	rt := publication.runtime
-
 	rt.AcquireRequest()
-	s.runtimeMu.RUnlock()
+	return rt
+}
 
-	defer rt.ReleaseRequest()
+// metricsHandler makes one runtime selection for both the exposure decision
+// and any fallback routing. A reload cannot split them across generations.
+func (s *Server) metricsHandler(metrics http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rt := s.acquireRuntime()
+		if rt == nil {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer rt.ReleaseRequest()
+		if rt.ObservabilityEnabled {
+			metrics.ServeHTTP(w, r)
+			return
+		}
+
+		// With metrics disabled, preserve ordinary proxy logging and routing.
+		var fallback http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s.proxyRequest(w, r, rt, time.Now())
+		})
+		if s.logger != nil {
+			fallback = middleware.LoggingMiddleware(s.logger)(fallback)
+		}
+		fallback.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) proxyRequest(
+	w http.ResponseWriter, r *http.Request, rt *runtime.Runtime, start time.Time,
+) {
+	rec := middleware.NewStatusRecorder(w)
+	w = rec
 
 	var done func()
 	if rt.ObservabilityEnabled {
@@ -328,9 +345,7 @@ func (s *Server) start(addr string, deps serverStartDeps) error {
 	mux := http.NewServeMux()
 	mux.Handle("/", s.Handler())
 
-	if rt.ObservabilityEnabled {
-		mux.Handle("/metrics", observability.Handler())
-	}
+	mux.Handle("/metrics", s.metricsHandler(observability.Handler()))
 
 	// Readiness endpoint.
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {

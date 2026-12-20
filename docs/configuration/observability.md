@@ -37,7 +37,22 @@ observability:
   enabled: false
 ```
 
-When disabled, Torus does not register the `/metrics` endpoint.
+When disabled, Torus applies normal proxy routing to `/metrics`. An explicit
+`/metrics` route or a catch-all `/` route can therefore serve an upstream
+response at this path. Without a matching route, Torus returns HTTP 404.
+Disabling Torus metrics does not block access to an upstream metrics endpoint.
+
+## Changes during reload
+
+A successful reload changes how new requests to `/metrics` are handled on
+the existing listener. When enabled, the Torus Prometheus handler takes
+precedence over matching proxy routes. A rejected reload leaves the current
+behavior unchanged.
+
+Each request uses the runtime selected at admission. An in-flight scrape
+can finish after metrics are disabled. The Prometheus registry is shared
+across generations, so disabling and re-enabling metrics does not reset
+counters or freeze metric values for an in-flight scrape.
 
 Normal proxy operation, health checks, and logging continue independently.
 
