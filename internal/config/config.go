@@ -207,10 +207,18 @@ func (c *Config) Validate() error {
 	seenPaths := make(map[string]struct{})
 
 	for i, route := range c.Routes {
-		if strings.TrimSpace(route.Path) == "" {
+		trimmed := strings.TrimSpace(route.Path)
+		if trimmed == "" {
 			return fmt.Errorf("routes[%d].path must not be empty", i)
 		}
+		if trimmed != route.Path {
+			return fmt.Errorf("routes[%d].path must not contain leading or trailing whitespace", i)
+		}
+		if !strings.HasPrefix(route.Path, "/") {
+			return fmt.Errorf("routes[%d].path must start with '/'", i)
+		}
 
+		// Preserve the exact path used for routing when checking duplicates.
 		if _, exists := seenPaths[route.Path]; exists {
 			return fmt.Errorf("duplicate route path %q", route.Path)
 		}
