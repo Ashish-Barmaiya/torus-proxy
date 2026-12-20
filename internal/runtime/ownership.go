@@ -67,8 +67,13 @@ func (r *Runtime) Claim() (*Ownership, error) {
 		uint32(runtimeFresh),
 		uint32(runtimePublished),
 	) {
-		if len(r.backendURLs) != 0 {
-			r.releaseMetrics = observability.RetainBackendMetrics(r.backendURLs)
+		if len(r.backendURLs) != 0 || len(r.routePaths) != 0 {
+			releaseBackends := observability.RetainBackendMetrics(r.backendURLs)
+			releaseRoutes := observability.RetainRouteMetrics(r.routePaths)
+			r.releaseMetrics = func() {
+				releaseRoutes()
+				releaseBackends()
+			}
 		}
 		return &Ownership{
 			runtime: r,

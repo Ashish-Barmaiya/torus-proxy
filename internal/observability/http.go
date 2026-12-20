@@ -3,6 +3,7 @@ package observability
 import "github.com/prometheus/client_golang/prometheus"
 
 type httpMetricsStruct struct {
+	owners          *routeOwners
 	requestsTotal   *prometheus.CounterVec
 	requestDuration *prometheus.HistogramVec
 	inflight        prometheus.Gauge
@@ -10,6 +11,7 @@ type httpMetricsStruct struct {
 
 func newHTTPMetrics() httpMetricsStruct {
 	return httpMetricsStruct{
+		owners: &routeOwners{refs: make(map[string]int)},
 		requestsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Namespace: "torus",

@@ -5,6 +5,17 @@ import (
 	"time"
 )
 
+// metricMethod bounds Prometheus labels without changing the forwarded method.
+// HTTP methods are case-sensitive.
+func metricMethod(method string) string {
+	switch method {
+	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "TRACE":
+		return method
+	default:
+		return "_OTHER"
+	}
+}
+
 func normalizeRoute(route string) string {
 	if route == "" {
 		return "unmatched"
@@ -15,14 +26,14 @@ func normalizeRoute(route string) string {
 // RecordHTTPRequest increments the total HTTP request counter
 func RecordHTTPRequest(method, route string, status int) {
 	httpMetrics.requestsTotal.
-		WithLabelValues(method, normalizeRoute(route), strconv.Itoa(status)).
+		WithLabelValues(metricMethod(method), normalizeRoute(route), strconv.Itoa(status)).
 		Inc()
 }
 
 // ObserveHTTPRequestDuration records the end-to-end request latency
 func ObserveHTTPRequestDuration(method, route string, duration time.Duration) {
 	httpMetrics.requestDuration.
-		WithLabelValues(method, normalizeRoute(route)).
+		WithLabelValues(metricMethod(method), normalizeRoute(route)).
 		Observe(duration.Seconds())
 }
 

@@ -30,6 +30,7 @@ type Runtime struct {
 
 	metrics        http.Handler
 	backendURLs    map[string]struct{}
+	routePaths     map[string]struct{}
 	releaseMetrics func()
 
 	cancel context.CancelFunc

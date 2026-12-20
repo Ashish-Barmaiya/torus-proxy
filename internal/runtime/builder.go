@@ -177,12 +177,14 @@ func buildRuntime(
 	}
 
 	// Complete the routing graph before activating workers.
+	routePaths := make(map[string]struct{}, len(cfg.Routes))
 	for i, routeConfig := range cfg.Routes {
 		svc, ok := services[routeConfig.Service]
 		if !ok || svc == nil {
 			return nil, fmt.Errorf("routes[%d].service %q does not exist", i, routeConfig.Service)
 		}
 
+		routePaths[routeConfig.Path] = struct{}{}
 		router.AddRoute(
 			routeConfig.Path,
 			svc,
@@ -202,6 +204,7 @@ func buildRuntime(
 	)
 
 	// Keep series across observability toggles while the URL remains configured.
+	rt.routePaths = routePaths
 	rt.backendURLs = make(map[string]struct{}, len(allBackends))
 	for _, backend := range allBackends {
 		rt.backendURLs[backend.URL] = struct{}{}
