@@ -1,8 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strconv"
@@ -279,11 +281,23 @@ func LoadConfig(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Parse the YAML file into a Config struct
+
+	decoder := yaml.NewDecoder(bytes.NewReader(file))
+	decoder.KnownFields(true)
+
 	var config Config
-	err = yaml.Unmarshal(file, &config)
-	if err != nil {
-		return nil, err
+	if err := decoder.Decode(&config); err == io.EOF {
+		return nil, fmt.Errorf("empty configuration file")
+	} else if err != nil {
+		return nil, fmt.Errorf("decode configuration: %w", err)
+	}
+
+	// A second document, even an empty one, must never be silently ignored.
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err == nil {
+		return nil, fmt.Errorf("expected a single YAML document")
+	} else if err != io.EOF {
+		return nil, fmt.Errorf("invalid YAML after first document: %w", err)
 	}
 
 	// Validate the configuration schema version
