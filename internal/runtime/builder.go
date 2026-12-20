@@ -60,6 +60,11 @@ func buildRuntime(
 ) (*Runtime, error) {
 	start := time.Now()
 
+	// Direct callers may have bypassed the configuration loader.
+	if err := cfg.HealthCheck.ValidateDurations(); err != nil {
+		return nil, err
+	}
+
 	// Load TLS configuration before allocating runtime resources.
 	tlsCfg, err := cfg.Tls.LoadTlsConfig()
 	if err != nil {

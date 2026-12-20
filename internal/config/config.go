@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -63,6 +64,27 @@ func (c ObservabilityConfig) EnabledValue() bool {
 	return *c.Enabled
 }
 
+// ValidateDurations checks milliseconds before conversion can overflow.
+func (h HealthCheckConfig) ValidateDurations() error {
+	const maxMS = math.MaxInt64 / int64(time.Millisecond)
+	if h.IntervalMs <= 0 {
+		return fmt.Errorf("health.interval_ms must be greater than 0")
+	}
+	if int64(h.IntervalMs) > maxMS {
+		return fmt.Errorf("health.interval_ms must not exceed %d", maxMS)
+	}
+	if h.TimeoutMs <= 0 {
+		return fmt.Errorf("health.timeout_ms must be greater than 0")
+	}
+	if int64(h.TimeoutMs) > maxMS {
+		return fmt.Errorf("health.timeout_ms must not exceed %d", maxMS)
+	}
+	if h.TimeoutMs > h.IntervalMs {
+		return fmt.Errorf("health.timeout_ms cannot be greater than health.interval_ms")
+	}
+	return nil
+}
+
 func (h HealthCheckConfig) Interval() time.Duration {
 	return time.Duration(h.IntervalMs) * time.Millisecond
 }
@@ -78,17 +100,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("server.addr must not be empty")
 	}
 
-	// Health checks
-	if c.HealthCheck.IntervalMs <= 0 {
-		return fmt.Errorf("health.interval_ms must be greater than 0")
-	}
-
-	if c.HealthCheck.TimeoutMs <= 0 {
-		return fmt.Errorf("health.timeout_ms must be greater than 0")
-	}
-
-	if c.HealthCheck.TimeoutMs > c.HealthCheck.IntervalMs {
-		return fmt.Errorf("health.timeout_ms cannot be greater than health.interval_ms")
+	if err := c.HealthCheck.ValidateDurations(); err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(c.HealthCheck.Path) == "" {
