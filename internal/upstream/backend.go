@@ -8,16 +8,14 @@ import (
 	"net/url"
 	"sync/atomic"
 	"time"
-	"torus-proxy/internal/observability"
 
 	"github.com/google/uuid"
 )
 
 type Backend struct {
-	URL                  string
-	Proxy                *httputil.ReverseProxy
-	healthy              atomic.Bool
-	observabilityEnabled bool
+	URL     string
+	Proxy   *httputil.ReverseProxy
+	healthy atomic.Bool
 }
 
 // IsHealthy returns true if the backend is currently healthy
@@ -28,9 +26,6 @@ func (b *Backend) IsHealthy() bool {
 // SetHealthy updates the health status
 func (b *Backend) SetHealthy(val bool) {
 	b.healthy.Store(val)
-	if b.observabilityEnabled {
-		observability.SetBackendHealth(b.URL, val)
-	}
 }
 
 // CloseIdleConnections releases idle connections held by the
@@ -124,9 +119,8 @@ func NewBackend(targetUrl string, observabilityEnabled bool) (*Backend, error) {
 	}
 
 	b := &Backend{
-		URL:                  targetUrl,
-		Proxy:                proxy,
-		observabilityEnabled: observabilityEnabled,
+		URL:   targetUrl,
+		Proxy: proxy,
 	}
 	b.SetHealthy(true)
 	return b, nil

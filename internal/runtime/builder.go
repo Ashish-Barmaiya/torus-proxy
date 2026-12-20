@@ -201,6 +201,14 @@ func buildRuntime(
 		resources...,
 	)
 
+	if observabilityEnabled {
+		health := make(map[string][]func() bool)
+		for _, backend := range allBackends {
+			health[backend.URL] = append(health[backend.URL], backend.IsHealthy)
+		}
+		rt.metrics = observability.HandlerWithHealth(health)
+	}
+
 	// Stage 2: Activate health workers only after successful
 	// construction of the complete runtime graph.
 	for _, backend := range allBackends {
@@ -235,4 +243,13 @@ func buildRuntime(
 	committed = true
 
 	return rt, nil
+}
+
+// MetricsHandler returns the scrape handler bound to this runtime.
+// Manually constructed runtimes without a backend inventory use fallback.
+func (r *Runtime) MetricsHandler(fallback http.Handler) http.Handler {
+	if r.metrics != nil {
+		return r.metrics
+	}
+	return fallback
 }

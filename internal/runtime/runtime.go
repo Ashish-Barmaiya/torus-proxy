@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"crypto/tls"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"torus-proxy/internal/routing"
@@ -26,6 +27,8 @@ type Runtime struct {
 	Router               *routing.Router
 	TLSConfig            *tls.Config
 	ObservabilityEnabled bool
+
+	metrics http.Handler
 
 	cancel context.CancelFunc
 

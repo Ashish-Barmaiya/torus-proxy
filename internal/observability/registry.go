@@ -30,7 +30,6 @@ func newRegistry() *prometheus.Registry {
 		backendMetrics.requestsTotal,
 		backendMetrics.requestDuration,
 		backendMetrics.errorsTotal,
-		backendMetrics.up,
 	)
 
 	// Runtime metrics

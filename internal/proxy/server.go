@@ -185,7 +185,7 @@ func (s *Server) metricsHandler(metrics http.Handler) http.Handler {
 		}
 		defer rt.ReleaseRequest()
 		if rt.ObservabilityEnabled {
-			metrics.ServeHTTP(w, r)
+			rt.MetricsHandler(metrics).ServeHTTP(w, r)
 			return
 		}
 

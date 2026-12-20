@@ -60,18 +60,6 @@ func RecordBackendError(backend string) {
 		Inc()
 }
 
-// SetBackendHealth updates the backend health gauge
-func SetBackendHealth(backend string, healthy bool) {
-	value := 0.0
-	if healthy {
-		value = 1.0
-	}
-
-	backendMetrics.up.
-		WithLabelValues(backend).
-		Set(value)
-}
-
 // RecordRuntimeReload records the result of a runtime reload
 func RecordRuntimeReload(success bool) {
 	result := "failure"

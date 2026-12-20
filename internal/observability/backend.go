@@ -6,7 +6,6 @@ type backendMetricsStruct struct {
 	requestsTotal   *prometheus.CounterVec
 	requestDuration *prometheus.HistogramVec
 	errorsTotal     *prometheus.CounterVec
-	up              *prometheus.GaugeVec
 }
 
 func newBackendMetrics() backendMetricsStruct {
@@ -56,18 +55,6 @@ func newBackendMetrics() backendMetricsStruct {
 				Subsystem: "backend",
 				Name:      "errors_total",
 				Help:      "Total number of backend request failures.",
-			},
-			[]string{
-				"backend",
-			},
-		),
-
-		up: prometheus.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Namespace: "torus",
-				Subsystem: "backend",
-				Name:      "up",
-				Help:      "Current backend health status (1 = healthy, 0 = unhealthy).",
 			},
 			[]string{
 				"backend",
