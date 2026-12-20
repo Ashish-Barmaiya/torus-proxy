@@ -28,7 +28,9 @@ type Runtime struct {
 	TLSConfig            *tls.Config
 	ObservabilityEnabled bool
 
-	metrics http.Handler
+	metrics        http.Handler
+	backendURLs    map[string]struct{}
+	releaseMetrics func()
 
 	cancel context.CancelFunc
 
@@ -117,6 +119,9 @@ func (r *Runtime) finalize() {
 
 		r.requestWG.Wait()
 		r.workerWG.Wait()
+		if r.releaseMetrics != nil {
+			r.releaseMetrics()
+		}
 
 		for _, resource := range r.ownedResources {
 			resource.CloseIdleConnections()

@@ -1,6 +1,10 @@
 package runtime
 
-import "errors"
+import (
+	"errors"
+
+	"torus-proxy/internal/observability"
+)
 
 type runtimeState uint32
 
@@ -63,6 +67,9 @@ func (r *Runtime) Claim() (*Ownership, error) {
 		uint32(runtimeFresh),
 		uint32(runtimePublished),
 	) {
+		if len(r.backendURLs) != 0 {
+			r.releaseMetrics = observability.RetainBackendMetrics(r.backendURLs)
+		}
 		return &Ownership{
 			runtime: r,
 		}, nil

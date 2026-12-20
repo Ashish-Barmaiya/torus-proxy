@@ -201,6 +201,11 @@ func buildRuntime(
 		resources...,
 	)
 
+	// Keep series across observability toggles while the URL remains configured.
+	rt.backendURLs = make(map[string]struct{}, len(allBackends))
+	for _, backend := range allBackends {
+		rt.backendURLs[backend.URL] = struct{}{}
+	}
 	if observabilityEnabled {
 		health := make(map[string][]func() bool)
 		for _, backend := range allBackends {

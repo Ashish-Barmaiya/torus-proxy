@@ -3,6 +3,7 @@ package observability
 import "github.com/prometheus/client_golang/prometheus"
 
 type backendMetricsStruct struct {
+	owners          *backendOwners
 	requestsTotal   *prometheus.CounterVec
 	requestDuration *prometheus.HistogramVec
 	errorsTotal     *prometheus.CounterVec
@@ -10,6 +11,7 @@ type backendMetricsStruct struct {
 
 func newBackendMetrics() backendMetricsStruct {
 	return backendMetricsStruct{
+		owners: &backendOwners{refs: make(map[string]int)},
 		requestsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Namespace: "torus",
