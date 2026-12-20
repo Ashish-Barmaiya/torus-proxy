@@ -112,6 +112,9 @@ func (c *Config) Validate() error {
 		if name == "" {
 			return fmt.Errorf("services[%d].name must not be empty", i)
 		}
+		if name != svc.Name {
+			return fmt.Errorf("services[%d].name must not contain leading or trailing whitespace", i)
+		}
 
 		if _, exists := seenServices[name]; exists {
 			return fmt.Errorf("duplicate service name %q", name)
@@ -217,6 +220,9 @@ func (c *Config) Validate() error {
 
 		if serviceName == "" {
 			return fmt.Errorf("routes[%d].service must not be empty", i)
+		}
+		if serviceName != route.Service {
+			return fmt.Errorf("routes[%d].service must not contain leading or trailing whitespace", i)
 		}
 
 		if _, exists := seenServices[serviceName]; !exists {

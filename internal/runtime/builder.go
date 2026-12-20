@@ -172,8 +172,11 @@ func buildRuntime(
 	}
 
 	// Complete the routing graph before activating workers.
-	for _, routeConfig := range cfg.Routes {
-		svc := services[routeConfig.Service]
+	for i, routeConfig := range cfg.Routes {
+		svc, ok := services[routeConfig.Service]
+		if !ok || svc == nil {
+			return nil, fmt.Errorf("routes[%d].service %q does not exist", i, routeConfig.Service)
+		}
 
 		router.AddRoute(
 			routeConfig.Path,
