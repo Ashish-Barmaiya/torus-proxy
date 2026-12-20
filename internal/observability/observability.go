@@ -3,6 +3,8 @@ package observability
 import (
 	"strconv"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // metricMethod bounds Prometheus labels without changing the forwarded method.
@@ -25,16 +27,36 @@ func normalizeRoute(route string) string {
 
 // RecordHTTPRequest increments the total HTTP request counter
 func RecordHTTPRequest(method, route string, status int) {
-	httpMetrics.requestsTotal.
-		WithLabelValues(metricMethod(method), normalizeRoute(route), strconv.Itoa(status)).
-		Inc()
+	method = metricMethod(method)
+	if series := httpMetrics.owners.series(route); series != nil {
+		key := counterKey{method, status}
+		if cached, ok := series.counters.Load(key); ok {
+			cached.(prometheus.Counter).Inc()
+			return
+		}
+		// Concurrent first observations get the same child from the vector.
+		counter := httpMetrics.requestsTotal.WithLabelValues(method, route, strconv.Itoa(status))
+		series.counters.Store(key, counter)
+		counter.Inc()
+		return
+	}
+	httpMetrics.requestsTotal.WithLabelValues(method, normalizeRoute(route), strconv.Itoa(status)).Inc()
 }
 
 // ObserveHTTPRequestDuration records the end-to-end request latency
 func ObserveHTTPRequestDuration(method, route string, duration time.Duration) {
-	httpMetrics.requestDuration.
-		WithLabelValues(metricMethod(method), normalizeRoute(route)).
-		Observe(duration.Seconds())
+	method = metricMethod(method)
+	if series := httpMetrics.owners.series(route); series != nil {
+		if cached, ok := series.durations.Load(method); ok {
+			cached.(prometheus.Observer).Observe(duration.Seconds())
+			return
+		}
+		observer := httpMetrics.requestDuration.WithLabelValues(method, route)
+		series.durations.Store(method, observer)
+		observer.Observe(duration.Seconds())
+		return
+	}
+	httpMetrics.requestDuration.WithLabelValues(method, normalizeRoute(route)).Observe(duration.Seconds())
 }
 
 // TrackInflight increments the in-flight request gauge and returns

@@ -1,14 +1,34 @@
 package observability
 
 import (
+	"strconv"
 	"sync"
-
-	"github.com/prometheus/client_golang/prometheus"
 )
 
 type routeOwners struct {
-	mu   sync.Mutex
-	refs map[string]int
+	mu      sync.Mutex
+	refs    map[string]int
+	byRoute sync.Map // path -> *routeSeries, shared until the last owner drains
+}
+
+// Only admitted requests populate this cache. The runtime drains all writers
+// before final release. Unmatched requests use the process-wide vectors directly.
+type routeSeries struct {
+	counters  sync.Map // counterKey -> prometheus.Counter
+	durations sync.Map // normalized method -> prometheus.Observer
+}
+
+type counterKey struct {
+	method string
+	status int
+}
+
+func (o *routeOwners) series(path string) *routeSeries {
+	v, _ := o.byRoute.Load(path)
+	if v == nil {
+		return nil
+	}
+	return v.(*routeSeries)
 }
 
 // RetainRouteMetrics preserves configured paths across overlapping runtimes,
@@ -19,6 +39,9 @@ func RetainRouteMetrics(paths map[string]struct{}) func() {
 	o := m.owners
 	o.mu.Lock()
 	for path := range paths {
+		if o.refs[path] == 0 {
+			o.byRoute.Store(path, new(routeSeries))
+		}
 		o.refs[path]++
 	}
 	o.mu.Unlock()
@@ -31,9 +54,17 @@ func RetainRouteMetrics(paths map[string]struct{}) func() {
 			o.refs[path]--
 			if o.refs[path] == 0 {
 				delete(o.refs, path)
-				match := prometheus.Labels{"route": path}
-				m.requestsTotal.DeletePartialMatch(match)
-				m.requestDuration.DeletePartialMatch(match)
+				series := o.series(path)
+				o.byRoute.Delete(path)
+				series.counters.Range(func(k, _ any) bool {
+					key := k.(counterKey)
+					m.requestsTotal.DeleteLabelValues(key.method, path, strconv.Itoa(key.status))
+					return true
+				})
+				series.durations.Range(func(k, _ any) bool {
+					m.requestDuration.DeleteLabelValues(k.(string), path)
+					return true
+				})
 			}
 			o.mu.Unlock()
 		}
