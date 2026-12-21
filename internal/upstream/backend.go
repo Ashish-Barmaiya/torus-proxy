@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"sync/atomic"
 	"time"
@@ -75,29 +76,25 @@ func NewBackend(targetUrl string, observabilityEnabled bool) (*Backend, error) {
 		pr.Out.URL.Scheme = u.Scheme
 		pr.Out.URL.Host = u.Host
 
-		// Extract client IP
-		clientIP, _, err := net.SplitHostPort(pr.In.RemoteAddr)
-		if err != nil {
-			clientIP = pr.In.RemoteAddr
+		// Direct-peer policy. Never copy the inbound forwarding chain.
+		h := pr.Out.Header
+		h.Del("Forwarded")
+		h.Del("X-Real-IP")
+		h.Del("X-Forwarded-For")
+		if peer, err := netip.ParseAddrPort(pr.In.RemoteAddr); err == nil {
+			h.Set("X-Forwarded-For", peer.Addr().WithZone("").Unmap().String())
 		}
 
-		// X-Forwarder-For
-		if prior := pr.In.Header.Get("X-Forwarded-For"); prior != "" {
-			pr.Out.Header.Set("X-Forwarded-For", prior+", "+clientIP)
-		} else {
-			pr.Out.Header.Set("X-Forwarded-For", clientIP)
-		}
-
-		// X-Forwarder-Proto
+		// X-Forwarded-Proto
 		if pr.In.TLS != nil {
-			pr.Out.Header.Set("X-Forwarded-Proto", "https")
+			h.Set("X-Forwarded-Proto", "https")
 		} else {
-			pr.Out.Header.Set("X-Forwarded-Proto", "http")
+			h.Set("X-Forwarded-Proto", "http")
 		}
 
-		// X-Forwarded-Host
+		h.Del("X-Forwarded-Host")
 		if host := pr.In.Host; host != "" {
-			pr.Out.Header.Set("X-Forwarded-Host", host)
+			h.Set("X-Forwarded-Host", host)
 		}
 
 		// X-Request-ID

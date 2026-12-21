@@ -135,7 +135,11 @@ The underlying transport is configured with:
 The proxy rewrite function performs the following work before forwarding:
 
 1. Sets the outbound URL scheme and host to the selected upstream.
-2. Appends or creates an `X-Forwarded-For` header from the client address.
+2. Replaces `X-Forwarded-For` with the direct TCP peer IP. Torus omits the
+   header if the peer address cannot be parsed as an IP and port. It drops
+   inbound `Forwarded` and `X-Real-IP` headers. No ingress proxy is trusted
+   to supply client addresses. Behind a load balancer, the backend sees
+   the balancer's IP and the scheme of its connection to Torus.
 3. Sets `X-Forwarded-Proto` to `http` or `https` based on whether the incoming request was TLS.
 4. Copies the original `Host` into `X-Forwarded-Host`.
 5. Preserves or creates an `X-Request-ID` value using `github.com/google/uuid`.
