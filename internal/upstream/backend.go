@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
+	"torus-proxy/internal/requestid"
 )
 
 type Backend struct {
@@ -97,12 +97,7 @@ func NewBackend(targetUrl string, observabilityEnabled bool) (*Backend, error) {
 			h.Set("X-Forwarded-Host", host)
 		}
 
-		// X-Request-ID
-		reqID := pr.In.Header.Get("X-Request-ID")
-		if reqID == "" {
-			reqID = uuid.NewString()
-		}
-		pr.Out.Header.Set("X-Request-ID", reqID)
+		h.Set("X-Request-ID", requestid.FromHeader(pr.In.Header))
 	}
 	proxy.Transport = newInstrumentedTransport(
 		customTransport,
@@ -111,7 +106,8 @@ func NewBackend(targetUrl string, observabilityEnabled bool) (*Backend, error) {
 	)
 
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		log.Printf("proxy error: %v", err)
+		// Error text can contain the request target or arbitrary upstream data.
+		log.Printf("proxy error: bad gateway (%T)", err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 	}
 

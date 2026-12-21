@@ -16,7 +16,6 @@ const (
 	httpServerTracerName       = "torus-proxy/http-server"
 	httpClientTracerName       = "torus-proxy/http-client"
 	runtimeGenerationAttribute = "torus.runtime.generation"
-	requestIDAttribute         = "torus.request.id"
 )
 
 // StartHTTPServerSpan extracts an incoming trace context and starts the
@@ -35,19 +34,11 @@ func StartHTTPServerSpan(
 
 	attrs := []attribute.KeyValue{
 		semconv.HTTPRequestMethodKey.String(r.Method),
-		semconv.URLPathKey.String(r.URL.Path),
 		semconv.URLSchemeKey.String(requestScheme(r)),
 		attribute.Int64(
 			runtimeGenerationAttribute,
 			int64(runtimeGeneration),
 		),
-	}
-
-	if requestID := r.Header.Get("X-Request-ID"); requestID != "" {
-		attrs = append(
-			attrs,
-			attribute.String(requestIDAttribute, requestID),
-		)
 	}
 
 	ctx, span := otel.Tracer(httpServerTracerName).Start(
@@ -106,12 +97,12 @@ func FinishHTTPServerSpan(
 }
 
 // StartHTTPClientSpan starts an outbound HTTP client span and injects its context into the request headers.
-func StartHTTPClientSpan(req *http.Request, backend string) (*http.Request, trace.Span) {
+func StartHTTPClientSpan(req *http.Request, _ string) (*http.Request, trace.Span) {
 	attrs := []attribute.KeyValue{
 		semconv.HTTPRequestMethodKey.String(req.Method),
 		semconv.URLSchemeKey.String(req.URL.Scheme),
-		semconv.URLPathKey.String(req.URL.Path),
-		attribute.String("torus.backend", backend),
+		// Use the rewritten origin only. Configured URLs may contain credentials or queries.
+		attribute.String("torus.backend", req.URL.Scheme+"://"+req.URL.Host),
 	}
 
 	if host := req.URL.Hostname(); host != "" {
@@ -149,8 +140,9 @@ func FinishHTTPClientSpan(span trace.Span, resp *http.Response, err error) {
 	}
 
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		// Keep a diagnostic event without exporting arbitrary error text.
+		span.AddEvent("transport_error")
+		span.SetStatus(codes.Error, "transport_error")
 		span.SetAttributes(attribute.String("error.type", "transport_error"))
 		span.End()
 		return

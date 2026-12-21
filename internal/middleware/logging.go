@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/google/uuid"
+	"torus-proxy/internal/requestid"
 )
 
 type contextKey string
@@ -17,10 +17,7 @@ const RequestIDKey contextKey = "request_id"
 func LoggingMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			reqID := r.Header.Get("X-Request-ID")
-			if reqID == "" {
-				reqID = uuid.NewString()
-			}
+			reqID := requestid.FromHeader(r.Header)
 
 			// ReqID stored in context
 			ctx := context.WithValue(r.Context(), RequestIDKey, reqID)
@@ -36,10 +33,8 @@ func LoggingMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 
 			logger.Info("request",
 				"method", r.Method,
-				"path", r.URL.Path,
 				"status", wrapped.Status(),
 				"duration_ms", time.Since(start).Milliseconds(),
-				"request_id", reqID,
 				"client_ip", r.RemoteAddr,
 			)
 		})

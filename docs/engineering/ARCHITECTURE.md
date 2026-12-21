@@ -142,7 +142,17 @@ The proxy rewrite function performs the following work before forwarding:
    the balancer's IP and the scheme of its connection to Torus.
 3. Sets `X-Forwarded-Proto` to `http` or `https` based on whether the incoming request was TLS.
 4. Copies the original `Host` into `X-Forwarded-Host`.
-5. Preserves or creates an `X-Request-ID` value using `github.com/google/uuid`.
+5. Preserves a single `X-Request-ID` of 1–128 ASCII letters, digits, dots,
+   underscores or hyphens. Missing, duplicate or invalid values are replaced
+   with a UUIDv4. The ID is forwarded for correlation only.
+
+Torus omits request IDs and raw request targets from access logs and HTTP
+spans. Server spans identify matched routes by configured prefix. Unmatched
+requests omit `http.route`. Client spans identify the upstream by scheme and
+authority without credentials, path or query. Transport failures produce a
+`transport_error` event and error type without the underlying error text.
+Access logs still include the direct peer address. Backend metric labels
+still use configured URLs, so keep secrets out of upstream configuration.
 
 Failures in the reverse proxy path are converted into `502 Bad Gateway` responses by the backend error handler.
 

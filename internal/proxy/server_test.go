@@ -358,12 +358,8 @@ func TestProxyFlow_HTTPServerSpan(t *testing.T) {
 		)
 	}
 
-	if value, ok := spanAttribute(span, "url.path"); !ok ||
-		value.AsString() != "/api" {
-		t.Fatalf(
-			"url.path = %v, want /api",
-			value,
-		)
+	if _, ok := spanAttribute(span, "url.path"); ok {
+		t.Fatal("unexpected url.path in server span")
 	}
 
 	if value, ok := spanAttribute(span, "url.scheme"); !ok ||
@@ -398,12 +394,8 @@ func TestProxyFlow_HTTPServerSpan(t *testing.T) {
 		)
 	}
 
-	if value, ok := spanAttribute(span, "torus.request.id"); !ok ||
-		value.AsString() != "request-123" {
-		t.Fatalf(
-			"torus.request.id = %v, want request-123",
-			value,
-		)
+	if _, ok := spanAttribute(span, "torus.request.id"); ok {
+		t.Fatal("unexpected torus.request.id in server span")
 	}
 }
 
