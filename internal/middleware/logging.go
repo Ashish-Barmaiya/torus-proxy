@@ -13,16 +13,6 @@ type contextKey string
 
 const RequestIDKey contextKey = "request_id"
 
-type responseWriter struct {
-	http.ResponseWriter
-	statusCode int
-}
-
-func (rw *responseWriter) WriteHeader(code int) {
-	rw.statusCode = code
-	rw.ResponseWriter.WriteHeader(code)
-}
-
 // LoggingMiddleware returns a middleware that logs every request as structured JSON
 func LoggingMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -40,14 +30,14 @@ func LoggingMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 			r.Header.Set("X-Request-ID", reqID)
 
 			start := time.Now()
-			wrapped := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+			wrapped := NewStatusRecorder(w)
 
 			next.ServeHTTP(wrapped, r)
 
 			logger.Info("request",
 				"method", r.Method,
 				"path", r.URL.Path,
-				"status", wrapped.statusCode,
+				"status", wrapped.Status(),
 				"duration_ms", time.Since(start).Milliseconds(),
 				"request_id", reqID,
 				"client_ip", r.RemoteAddr,

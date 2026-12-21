@@ -1,7 +1,7 @@
 # Shutdown and termination
 
-Torus gives active HTTP requests up to 25 seconds to finish during the first
-drain. **There is no application-wide exit deadline.** The supplied Compose
+Torus gives ordinary HTTP requests up to 25 seconds to finish during the
+first drain. **There is no application-wide exit deadline.** The supplied Compose
 and systemd configurations allow 45 seconds for a managed stop. A supervisor
 can interrupt unfinished requests, runtime cleanup or trace export at that limit.
 
@@ -34,9 +34,10 @@ repeated signals when you want requests and traces to drain.
 3. If the first drain fails, Torus cancels request contexts and allows a
    second drain of up to 5 seconds. If that fails, it attempts to close
    active HTTP connections and retains the failure.
-4. The server permanently closes runtime admission. It cancels the active
-   generation's workers, waits for registered requests and workers, releases
-   owned idle connections and waits for previous generations to retire.
+4. The server closes runtime admission and signals upgraded tunnels across
+   all generations to close. It cancels the active generation's workers,
+   waits for registered requests and workers, releases owned idle connections
+   and waits for previous generations to retire.
    Concurrent shutdown callers wait for the same terminal result.
 5. The application joins the server and watcher, closes the filesystem watch
    and gives tracing a fresh 5-second shutdown context.
@@ -50,6 +51,25 @@ A failed configuration reload alone leaves the watcher running. If serving
 fails and the server owns cleanup, it can close connections and retire runtimes
 before the application observes the failure. The application reports serving
 and cleanup errors together.
+
+## HTTP/1.1 upgrades during reload and shutdown
+
+A successful HTTP 101 upgrade creates a tunnel. A configuration reload
+leaves established tunnels on their original runtime. New requests use
+the replacement runtime as soon as Torus publishes it. An open tunnel can
+keep the previous runtime alive and delay completion of the reload. The
+watcher can still observe changes, but its next reload waits for retirement.
+
+During shutdown, the ordinary HTTP drain excludes upgraded connections.
+When that drain finishes, Torus cancels each remaining tunnel's upstream
+request and closes its client connection, including tunnels on previous
+runtimes. If the first drain times out, request cancellation can interrupt
+tunnels earlier, during escalation.
+
+**Tunnels have no separate grace period.** If ordinary requests have
+already finished, a stop can disconnect clients immediately. Clients should
+handle a transport disconnect and reconnect as appropriate. Torus does
+not initiate a protocol-specific closing handshake.
 
 ## Check the external stop budget
 

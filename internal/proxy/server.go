@@ -55,6 +55,11 @@ type Server struct {
 	// cannot be reopened.
 	admissionClosed bool
 
+	// Hijacked connections outlive the HTTP drain and may belong to
+	// any runtime generation. Only terminal shutdown cancels this scope.
+	tunnelCtx   context.Context
+	stopTunnels context.CancelFunc
+
 	// Tracks retirement of previously published runtimes.
 	// Registration is synchronized with shutdown by runtimeMu.
 	retirementWG sync.WaitGroup
@@ -130,7 +135,10 @@ func NewServer(
 		)
 	}
 
+	tunnelCtx, stopTunnels := context.WithCancel(context.Background())
 	s := &Server{
+		tunnelCtx:    tunnelCtx,
+		stopTunnels:  stopTunnels,
 		logger:       logger,
 		startDone:    make(chan struct{}),
 		shutdownDone: make(chan struct{}),
@@ -274,7 +282,16 @@ func (s *Server) proxyRequest(
 		return
 	}
 
-	transport.Forward(w, r, backend.Proxy)
+	out := rec.ForReverseProxy()
+	if r.Header.Get("Upgrade") != "" && s.tunnelCtx != nil {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		tunnel := &tunnelWriter{ResponseWriter: out, shutdown: s.tunnelCtx, cancel: cancel}
+		defer tunnel.detach()
+		out = tunnel
+		r = r.WithContext(ctx)
+	}
+	transport.Forward(out, r, backend.Proxy)
 }
 
 // Handler returns the proxy's HTTP handler with request logging applied
@@ -850,6 +867,12 @@ func (s *Server) retireRuntimes(publication *publishedRuntime) {
 	s.runtimeMu.Lock()
 	s.admissionClosed = true
 	s.runtimeMu.Unlock()
+
+	// HTTP shutdown excludes hijacked connections. Release those requests
+	// before waiting for either current or previous runtime generations.
+	if s.stopTunnels != nil {
+		s.stopTunnels()
+	}
 
 	logger := s.logger
 	var activeMS int64
