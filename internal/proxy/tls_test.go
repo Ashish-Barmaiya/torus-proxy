@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -12,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -42,46 +40,17 @@ func TestTLSIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	baseCtx, forceCancel := context.WithCancel(context.Background())
 	svc := service.NewService([]*upstream.Backend{b})
 	router := routing.NewRouter()
 	router.AddRoute("/api", svc)
 
-	rt := runtime.NewRuntime(1, "", router, tlsCfg, false, forceCancel)
+	rt := runtime.NewRuntime(1, "", router, tlsCfg, false, nil, b)
 	srv := mustNewServer(t, rt, testLogger)
 
-	// Start torus server on a random port with TLS
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := listener.Addr().String()
-
-	mux := http.NewServeMux()
-	mux.Handle("/", srv.Handler())
-
-	srv.baseCtx = baseCtx
-	srv.forceCancel = forceCancel
-
-	srv.srv = &http.Server{
-		Addr:         addr,
-		Handler:      mux,
-		BaseContext:  func(l net.Listener) context.Context { return baseCtx },
-		TLSConfig:    tlsCfg,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		IdleTimeout:  120 * time.Second,
-	}
-	srv.ready.Store(true)
-
-	go func() {
-		_ = srv.srv.ServeTLS(listener, "", "")
-	}()
-
-	// Wait for server to be ready and then send HTTPS request
-	time.Sleep(200 * time.Millisecond)
+	addr, _ := startLifecycleServer(t, srv, srv.Start)
 
 	client := &http.Client{
+		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		},
@@ -95,7 +64,10 @@ func TestTLSIntegration(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if string(body) != "https" {
 		t.Errorf("expected X-Forwarded-Proto 'https', got '%s'", string(body))
 	}

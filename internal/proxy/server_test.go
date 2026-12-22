@@ -55,25 +55,47 @@ func (l *closeTrackingListener) Close() error {
 	return err
 }
 
-func waitForServerState(
-	t *testing.T,
-	server *Server,
-	expected serverState,
-) {
-	t.Helper()
+// Shutdown emits this event after committing the state and readiness change,
+// before waiting for startup. The callback must never block the shutdown owner.
+type shutdownSignalHandler struct {
+	slog.Handler
+	began chan struct{}
+}
 
-	deadline := time.Now().Add(2 * time.Second)
-
-	for serverState(server.state.Load()) != expected {
-		if time.Now().After(deadline) {
-			t.Fatalf(
-				"timed out waiting for server state %v; current state is %v",
-				expected,
-				serverState(server.state.Load()),
-			)
+func (h *shutdownSignalHandler) Handle(ctx context.Context, r slog.Record) error {
+	if r.Message == "Shutting down server" {
+		select {
+		case h.began <- struct{}{}:
+		default:
 		}
+	}
+	return h.Handler.Handle(ctx, r)
+}
 
-		time.Sleep(time.Millisecond)
+func serverWithShutdownSignal(t *testing.T, rt *runtime.Runtime) (*Server, func()) {
+	t.Helper()
+	h := &shutdownSignalHandler{Handler: testLogger.Handler(), began: make(chan struct{}, 1)}
+	s := mustNewServer(t, rt, slog.New(h))
+	return s, func() {
+		t.Helper()
+		select {
+		case <-h.began:
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing shutdown transition")
+		}
+		if s.ready.Load() || serverState(s.state.Load()) != serverShuttingDown {
+			t.Fatal("expected shutdown to be blocked with readiness cleared")
+		}
+	}
+}
+
+func assertTerminalShutdown(t *testing.T, server *Server) {
+	t.Helper()
+	if err := server.Start("127.0.0.1:0"); !errors.Is(err, ErrServerStopped) {
+		t.Fatalf("restart returned %v, want ErrServerStopped", err)
+	}
+	if err := server.Shutdown(time.Second); err != nil {
+		t.Fatalf("repeated shutdown: %v", err)
 	}
 }
 
@@ -1267,16 +1289,8 @@ func TestServerStart_UnexpectedServeFailureStopsServer(t *testing.T) {
 		t.Fatal("timed out waiting for server listener")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-
-	for serverState(server.state.Load()) != serverRunning {
-		if time.Now().After(deadline) {
-			t.Fatalf(
-				"server did not become running, got %v",
-				serverState(server.state.Load()),
-			)
-		}
-		time.Sleep(time.Millisecond)
+	if addr, err := server.WaitStarted(); err != nil || addr == "" {
+		t.Fatalf("startup failed: address=%q err=%v", addr, err)
 	}
 
 	// Simulate an unexpected external listener failure
@@ -1395,16 +1409,8 @@ func TestServerStart_UnexpectedServeFailureWaitsForRuntimeCleanup(
 		t.Fatal("timed out waiting for server listener")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-
-	for serverState(server.state.Load()) != serverRunning {
-		if time.Now().After(deadline) {
-			t.Fatalf(
-				"server did not become running, got %v",
-				serverState(server.state.Load()),
-			)
-		}
-		time.Sleep(time.Millisecond)
+	if addr, err := server.WaitStarted(); err != nil || addr == "" {
+		t.Fatalf("startup failed: address=%q err=%v", addr, err)
 	}
 
 	if server.listener == nil {
@@ -1491,9 +1497,7 @@ func TestServerShutdown_BeforeStartPreventsStart(t *testing.T) {
 		)
 	}
 
-	if err := server.Start("127.0.0.1:0"); !errors.Is(err, ErrServerStopped) {
-		t.Fatalf("Start error = %v, want ErrServerStopped", err)
-	}
+	assertTerminalShutdown(t, server)
 
 	if got := serverState(server.state.Load()); got != serverStopped {
 		t.Fatalf("server state = %v, want serverStopped", got)
@@ -1606,7 +1610,7 @@ func TestServerStart_ShutdownBeforeListenerPublication(t *testing.T) {
 		nil,
 	)
 
-	server := mustNewServer(t, rt, testLogger)
+	server, waitShutdown := serverWithShutdownSignal(t, rt)
 
 	listenEntered := make(chan struct{})
 	releaseListen := make(chan struct{})
@@ -1653,7 +1657,7 @@ func TestServerStart_ShutdownBeforeListenerPublication(t *testing.T) {
 		shutdownResult <- server.Shutdown(5 * time.Second)
 	}()
 
-	waitForServerState(t, server, serverShuttingDown)
+	waitShutdown()
 
 	// Listener creation finishes only after Shutdown owns the lifecycle.
 	release()
@@ -1711,6 +1715,7 @@ func TestServerStart_ShutdownBeforeListenerPublication(t *testing.T) {
 	if got := serverState(server.state.Load()); got != serverStopped {
 		t.Fatalf("server state = %v, want serverStopped", got)
 	}
+	assertTerminalShutdown(t, server)
 }
 
 func TestServerStart_ShutdownBeforeServeRegistration(t *testing.T) {
@@ -1723,7 +1728,7 @@ func TestServerStart_ShutdownBeforeServeRegistration(t *testing.T) {
 		nil,
 	)
 
-	server := mustNewServer(t, rt, testLogger)
+	server, waitShutdown := serverWithShutdownSignal(t, rt)
 
 	serveEntered := make(chan struct{})
 	releaseServe := make(chan struct{})
@@ -1787,7 +1792,7 @@ func TestServerStart_ShutdownBeforeServeRegistration(t *testing.T) {
 	}()
 
 	// Shutdown must claim the lifecycle while Serve is paused.
-	waitForServerState(t, server, serverShuttingDown)
+	waitShutdown()
 
 	// Allow the real Serve call to register the listener.
 	release()
@@ -1842,6 +1847,7 @@ func TestServerStart_ShutdownBeforeServeRegistration(t *testing.T) {
 	if server.ready.Load() {
 		t.Fatal("server remained ready after shutdown")
 	}
+	assertTerminalShutdown(t, server)
 }
 
 func TestServerWaitStarted_MultipleWaiters(t *testing.T) {
@@ -2194,7 +2200,7 @@ func TestServerStart_ListenerFailureRacesWithShutdown(t *testing.T) {
 	}
 	t.Cleanup(releaseWorker)
 
-	server := mustNewServer(t, rt, testLogger)
+	server, waitShutdown := serverWithShutdownSignal(t, rt)
 
 	listenEntered := make(chan struct{})
 	releaseListen := make(chan struct{})
@@ -2242,7 +2248,7 @@ func TestServerStart_ListenerFailureRacesWithShutdown(t *testing.T) {
 
 	// Ensure Shutdown has claimed lifecycle ownership before
 	// allowing listener creation to fail.
-	waitForServerState(t, server, serverShuttingDown)
+	waitShutdown()
 
 	// Release listener creation using the idempotent release function.
 	releaseListenFunc()
@@ -2306,6 +2312,7 @@ func TestServerStart_ListenerFailureRacesWithShutdown(t *testing.T) {
 			gotStopCalls,
 		)
 	}
+	assertTerminalShutdown(t, server)
 }
 
 func TestServerStart_UnexpectedServeFailureRacesWithShutdown(t *testing.T) {
@@ -2343,7 +2350,7 @@ func TestServerStart_UnexpectedServeFailureRacesWithShutdown(t *testing.T) {
 	}
 	t.Cleanup(releaseWorker)
 
-	server := mustNewServer(t, rt, testLogger)
+	server, waitShutdown := serverWithShutdownSignal(t, rt)
 
 	serveReturned := make(chan struct{})
 	releaseServeResult := make(chan struct{})
@@ -2409,7 +2416,7 @@ func TestServerStart_UnexpectedServeFailureRacesWithShutdown(t *testing.T) {
 	}()
 
 	// Ensure Shutdown has claimed the lifecycle.
-	waitForServerState(t, server, serverShuttingDown)
+	waitShutdown()
 
 	// The real Serve operation should return because Shutdown closes
 	// the listener. Our injected function is still holding its result.
@@ -2487,6 +2494,7 @@ func TestServerStart_UnexpectedServeFailureRacesWithShutdown(t *testing.T) {
 			gotStopCalls,
 		)
 	}
+	assertTerminalShutdown(t, server)
 }
 
 func TestServerShutdown_ForcedCloseAfterSecondTimeout(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -203,37 +204,33 @@ func TestHotReload_ConcurrentTraffic(t *testing.T) {
 	}
 }
 
-// TestGracefulShutdown_DrainsRequests verifies graceful shutdown semantics.
-//
-// Flow:
-//  1. Start a backend that intentionally delays responses.
-//  2. Begin a long-running request.
-//  3. Initiate server shutdown while the request is in flight.
-//  4. Verify the in-flight request completes successfully.
-//  5. Verify shutdown completes cleanly.
-//  6. Verify new connections are rejected after shutdown begins.
-//
-// This confirms that Torus drains active requests during shutdown instead of
-// terminating them prematurely.
+// Hold an admitted request until Serve returns with the listener closed.
 func TestGracefulShutdown_DrainsRequests(t *testing.T) {
 	resetTestState(t)
-
-	backend := newSlowBackend(t, 500*time.Millisecond)
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/api", func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-gate
+		_, _ = io.WriteString(w, "slow-backend")
+	})
+	backend := httptest.NewServer(mux)
 	defer backend.Close()
-
 	configPath := newTempConfig(t)
-
-	writeConfig(
-		t,
-		configPath,
-		"127.0.0.1:0",
-		backend.URL,
-	)
-
-	_, server, _, baseURL := startProxy(t, configPath)
-
+	writeConfig(t, configPath, "127.0.0.1:0", backend.URL)
+	_, server, _, baseURL, exited := startProxyWithExit(t, configPath)
+	defer func() {
+		release()
+		if err := server.Shutdown(5 * time.Second); err != nil {
+			t.Errorf("shutdown: %v", err)
+		}
+	}()
 	client := &http.Client{
-		Timeout: 3 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
 	}
 
 	errCh := make(chan error, 1)
@@ -266,39 +263,40 @@ func TestGracefulShutdown_DrainsRequests(t *testing.T) {
 		errCh <- nil
 	}()
 
-	// Give the request time to reach the backend.
-	time.Sleep(100 * time.Millisecond)
-
-	shutdownDone := make(chan error, 1)
-
-	go func() {
-		shutdownDone <- server.Shutdown(2 * time.Second)
-	}()
-
 	select {
+	case <-entered:
 	case err := <-errCh:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("in-flight request did not complete")
+		t.Fatalf("request ended before admission: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("backend never received request")
 	}
-
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- server.Shutdown(10 * time.Second) }()
+	select {
+	case <-exited:
+	case err := <-shutdownDone:
+		t.Fatalf("shutdown returned before release: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("listener stayed open")
+	}
 	select {
 	case err := <-shutdownDone:
-		if err != nil {
-			t.Fatalf("shutdown failed: %v", err)
-		}
-
-	// Allow the 2s graceful-shutdown window, the 5s forced-shutdown
-	// window, and a small margin for shutdown polling.
-	case <-time.After(8 * time.Second):
-		t.Fatal("shutdown timed out")
+		t.Fatalf("shutdown skipped active request: %v", err)
+	default:
 	}
-
-	// New connections should fail.
-	_, err := client.Get(baseURL + "/api")
-	if err == nil {
-		t.Fatal("expected new request to fail after shutdown")
+	if resp, err := client.Get(baseURL + "/readyz"); err == nil {
+		resp.Body.Close()
+		t.Fatal("accepted a new connection during drain")
+	}
+	release()
+	for _, ch := range []<-chan error{errCh, shutdownDone} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("drain did not complete after release")
+		}
 	}
 }

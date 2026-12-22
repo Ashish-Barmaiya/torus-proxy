@@ -1,154 +1,149 @@
 package proxy
 
 import (
-	"context"
-	"fmt"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
-	"torus-proxy/internal/routing"
+
 	"torus-proxy/internal/runtime"
-	"torus-proxy/internal/service"
-	"torus-proxy/internal/upstream"
 )
 
-func TestGracefulShutdown(t *testing.T) {
-	// Slow mock backend
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(2 * time.Second)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("OK"))
-	}))
-	defer backend.Close()
-
-	b, err := upstream.NewBackend(backend.URL, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	svc := service.NewService([]*upstream.Backend{b})
-	router := routing.NewRouter()
-	router.AddRoute("/api", svc)
-
-	rt := runtime.NewRuntime(1, "", router, nil, false, nil)
-	srv := mustNewServer(t, rt, testLogger)
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := listener.Addr().String()
-
-	// Server setup
-	mux := http.NewServeMux()
-	mux.Handle("/", srv.Handler())
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		if srv.ready.Load() {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("ready"))
-		} else {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte("not ready"))
+// Start returning tells us Serve has exited. Shutdown may still be draining.
+func startLifecycleServer(t *testing.T, s *Server, start func(string) error) (string, <-chan struct{}) {
+	t.Helper()
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		if err := start("127.0.0.1:0"); err != nil {
+			t.Errorf("Start: %v", err)
 		}
+	}()
+	t.Cleanup(func() {
+		if err := s.Shutdown(5 * time.Second); err != nil {
+			t.Errorf("shutdown: %v", err)
+		}
+		awaitLifecycleEvent(t, exited, "Serve exit")
 	})
-
-	baseCtx, forceCancel := context.WithCancel(context.Background())
-	srv.baseCtx = baseCtx
-	srv.forceCancel = forceCancel
-
-	srv.srv = &http.Server{
-		Addr:        addr,
-		Handler:     mux,
-		BaseContext: func(l net.Listener) context.Context { return baseCtx },
-		// long timeouts
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		IdleTimeout:  120 * time.Second,
+	awaitLifecycleEvent(t, s.startDone, "startup")
+	addr, err := s.WaitStarted()
+	if err != nil || addr == "" {
+		t.Fatalf("WaitStarted: %q %v", addr, err)
 	}
-
-	srv.ready.Store(true)
-
-	go func() {
-		_ = srv.srv.Serve(listener)
-	}()
-
-	// Wait until the server is ready
-	readyURL := fmt.Sprintf("http://%s/readyz", addr)
-	waitForReady(t, readyURL, 5*time.Second)
-
-	type result struct {
-		status int
-		body   string
-		err    error
-	}
-
-	resCh := make(chan result, 1)
-	go func() {
-		req, _ := http.NewRequest("GET", fmt.Sprintf("http://%s/api", addr), nil)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			resCh <- result{err: err}
-			return
-		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
-		resCh <- result{status: resp.StatusCode, body: string(body)}
-	}()
-
-	time.Sleep(500 * time.Millisecond)
-
-	// Trigger graceful shutdown
-	shutdownErr := srv.Shutdown(5 * time.Second) // wait up to 5s
-	if shutdownErr != nil {
-		t.Fatalf("graceful shutdown failed: %v", shutdownErr)
-	}
-
-	// The in flight request must complete successfully
-	res := <-resCh
-	if res.err != nil {
-		t.Fatalf("request failed: %v", res.err)
-	}
-	if res.status != http.StatusOK {
-		t.Errorf("expected 200 OK, got %d", res.status)
-	}
-	if res.body != "OK" {
-		t.Errorf("expected body 'OK', got '%s'", res.body)
-	}
-
-	// After shutdown, new requests should be refused because the listener is closed.
-	_, err = http.Get(fmt.Sprintf("http://%s/", addr))
-	if err == nil {
-		t.Error("expected connection refused after shutdown, but request succeeded")
-	}
-
-	// Readiness should now return 503
-	resp, err := http.Get(readyURL)
-	if err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusServiceUnavailable {
-			t.Errorf("expected readiness 503 after shutdown, got %d", resp.StatusCode)
-		}
-	} // if err, that is also a sign that the server is down
+	return addr, exited
 }
 
-// helper to poll readiness until it returns 200
-func waitForReady(t *testing.T, url string, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		resp, err := http.Get(url)
-		if err == nil && resp.StatusCode == http.StatusOK {
-			resp.Body.Close()
-			return
-		}
-		if resp != nil {
-			resp.Body.Close()
-		}
-		time.Sleep(100 * time.Millisecond)
+func awaitLifecycleEvent[T any](t *testing.T, ch <-chan T, name string) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", name)
+		panic("unreachable")
 	}
-	t.Fatalf("server did not become ready within %v", timeout)
+}
+
+func TestGracefulShutdown(t *testing.T) {
+	testLifecycleDrain(t, false)
+}
+
+func TestServerShutdown_MarksUnreadyBeforeDrain(t *testing.T) {
+	testLifecycleDrain(t, true)
+}
+
+// Hold a real HTTP request either at the upstream or just before admission.
+// In both cases the listener must close before we allow the request to finish.
+func testLifecycleDrain(t *testing.T, beforeAdmission bool) {
+	t.Helper()
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	hold := func() {
+		close(entered)
+		<-gate
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !beforeAdmission {
+			hold()
+		}
+		_, _ = io.WriteString(w, "OK")
+	}))
+	t.Cleanup(backend.Close)
+	s := mustNewServer(t, buildRuntime(t, 1, []string{backend.URL}), testLogger)
+	start := s.Start
+	if beforeAdmission {
+		deps := realServerStartDeps()
+		deps.serve = func(srv *http.Server, ln net.Listener) error {
+			next := srv.Handler
+			srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api" {
+					hold()
+				}
+				next.ServeHTTP(w, r)
+			})
+			return srv.Serve(ln)
+		}
+		start = func(addr string) error { return s.start(addr, deps) }
+	}
+	addr, exited := startLifecycleServer(t, s, start)
+	defer release()
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	base := "http://" + addr
+	resp, err := client.Get(base + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial readiness: %s", resp.Status)
+	}
+	result := make(chan error, 1)
+	go func() {
+		resp, err := client.Get(base + "/api")
+		if err == nil {
+			body, readErr := io.ReadAll(resp.Body)
+			err = errors.Join(readErr, resp.Body.Close())
+			if err == nil && (resp.StatusCode != http.StatusOK || string(body) != "OK") {
+				err = errors.New("in-flight request lost its upstream response")
+			}
+		}
+		result <- err
+	}()
+	awaitLifecycleEvent(t, entered, "request barrier")
+	done := make(chan error, 1)
+	go func() { done <- s.Shutdown(10 * time.Second) }()
+	awaitLifecycleEvent(t, exited, "listener closure")
+	if s.ready.Load() || serverState(s.state.Load()) != serverShuttingDown {
+		t.Fatal("expected an unready server draining the request")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("shutdown returned with a blocked handler: %v", err)
+	default:
+	}
+	candidate := runtime.NewRuntime(2, "", nil, nil, false, nil)
+	if err := s.Reload(candidate); !errors.Is(err, ErrServerNotRunning) {
+		t.Fatalf("reload during drain: %v", err)
+	}
+	if err := candidate.Discard(); err != nil {
+		t.Fatalf("rejected candidate was claimed: %v", err)
+	}
+	if resp, err := client.Get(base + "/readyz"); err == nil {
+		resp.Body.Close()
+		t.Fatal("listener accepted a new request during drain")
+	}
+	release()
+	if err := awaitLifecycleEvent(t, result, "response"); err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitLifecycleEvent(t, done, "shutdown"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestGracefulShutdown_ForceCancellation verifies that an in-flight request
@@ -250,113 +245,5 @@ func TestGracefulShutdown_ForceCancellation(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("server Start did not return after shutdown")
-	}
-}
-
-// TestServerShutdown_MarksUnreadyBeforeDrain verifies that shutdown clears
-// readiness as soon as the server enters the shutting-down state, while
-// existing requests are still allowed to drain.
-func TestServerShutdown_MarksUnreadyBeforeDrain(t *testing.T) {
-	requestStarted := make(chan struct{})
-	releaseRequest := make(chan struct{})
-
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(requestStarted)
-
-		<-releaseRequest
-
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("done"))
-	}))
-	defer backend.Close()
-
-	rt := buildRuntime(t, 1, []string{backend.URL})
-	server := mustNewServer(t, rt, testLogger)
-	markServerRunningForTest(server)
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to create listener: %v", err)
-	}
-
-	addr := listener.Addr().String()
-
-	mux := http.NewServeMux()
-	mux.Handle("/", server.Handler())
-
-	server.srv = &http.Server{
-		Addr:    addr,
-		Handler: mux,
-	}
-
-	go func() {
-		_ = server.srv.Serve(listener)
-	}()
-
-	requestDone := make(chan error, 1)
-
-	go func() {
-		resp, err := http.Get("http://" + addr + "/api")
-		if err != nil {
-			requestDone <- err
-			return
-		}
-
-		defer resp.Body.Close()
-
-		_, err = io.ReadAll(resp.Body)
-		requestDone <- err
-	}()
-
-	// Ensure an existing request is in flight before shutdown begins
-	select {
-	case <-requestStarted:
-		// Expected
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for request to start")
-	}
-
-	shutdownStarted := make(chan error, 1)
-
-	go func() {
-		shutdownStarted <- server.Shutdown(5 * time.Second)
-	}()
-
-	// Wait until shutdown has entered its lifecycle transition
-	deadline := time.Now().Add(2 * time.Second)
-
-	for serverState(server.state.Load()) != serverShuttingDown {
-		if time.Now().After(deadline) {
-			t.Fatal("server did not enter shutting-down state")
-		}
-
-		time.Sleep(time.Millisecond)
-	}
-
-	// Readiness must be cleared immediately when shutdown begins, even though
-	// the existing request is still draining
-	if server.ready.Load() {
-		t.Fatal("server remained ready during shutdown")
-	}
-
-	// The active request must still be allowed to complete
-	close(releaseRequest)
-
-	select {
-	case err := <-requestDone:
-		if err != nil {
-			t.Fatalf("active request failed: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("active request did not complete")
-	}
-
-	select {
-	case err := <-shutdownStarted:
-		if err != nil {
-			t.Fatalf("shutdown failed: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("shutdown did not complete")
 	}
 }

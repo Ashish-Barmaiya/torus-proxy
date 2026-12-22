@@ -42,27 +42,6 @@ func newBackend(t *testing.T, response string) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
-// newSlowBackend creates an HTTP backend that intentionally delays responses.
-//
-// It is used to verify graceful shutdown behavior by keeping requests
-// in-flight while the proxy begins shutting down.
-func newSlowBackend(t *testing.T, delay time.Duration) *httptest.Server {
-	t.Helper()
-
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-
-	mux.HandleFunc("/api", func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(delay)
-		_, _ = io.WriteString(w, "slow-backend")
-	})
-
-	return httptest.NewServer(mux)
-}
-
 // newTempConfig creates an isolated temporary configuration file for a test.
 //
 // Each test receives its own configuration file to avoid interference between
@@ -185,6 +164,14 @@ func startProxy(
 ) (*reload.Manager, *proxy.Server, string, string) {
 	t.Helper()
 
+	manager, server, addr, base, _ := startProxyWithExit(t, configPath)
+	waitUntilReady(t, base)
+	return manager, server, addr, base
+}
+
+// startProxyWithExit exposes listener shutdown separately from request drainage.
+func startProxyWithExit(t *testing.T, configPath string) (*reload.Manager, *proxy.Server, string, string, <-chan struct{}) {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	manager := reload.NewManager(configPath, logger)
@@ -206,7 +193,9 @@ func startProxy(
 
 	manager.SetServer(server)
 
+	exited := make(chan struct{})
 	go func() {
+		defer close(exited)
 		if err := server.Start(rt.Addr); err != nil &&
 			err != http.ErrServerClosed {
 			t.Errorf("server exited: %v", err)
@@ -220,9 +209,7 @@ func startProxy(
 
 	baseURL := "http://" + addr
 
-	waitUntilReady(t, baseURL)
-
-	return manager, server, addr, baseURL
+	return manager, server, addr, baseURL, exited
 }
 
 // resetTestState resets observability and runtime state between tests.
