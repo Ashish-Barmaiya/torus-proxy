@@ -38,6 +38,9 @@ class Markdown:
 
         self.write()
 
+    def bold(self, text: str):
+        self.write(f"**{text}**")
+
     def bullet(self, text: str):
         self.write(f"- {text}")
 
@@ -464,7 +467,10 @@ def primary_metrics(
 
     # wrk
 
-    wrk = plots.get("wrk", {})
+    # The wrk generator writes wrk-*.png directly under plots/.
+    wrk = {key.removeprefix("wrk-").replace("-", "_"): value
+           for key, value in plots.items() if key.startswith("wrk-")}
+    wrk.update(plots.get("wrk", {}))
 
     if wrk:
 
@@ -496,7 +502,8 @@ def primary_metrics(
 
     # vegeta
 
-    vegeta = plots.get("vegeta", {})
+    vegeta = {key.replace("-", "_"): value
+              for key, value in plots.get("vegeta", {}).items()}
 
     if vegeta:
 

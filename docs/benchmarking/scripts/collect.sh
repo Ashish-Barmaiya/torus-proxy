@@ -22,56 +22,61 @@ require_directory "${DATASET_DIR}"
 
 log_info "Collecting benchmark metadata..."
 
+json_string() {
+    jq -n --arg value "$1" '$value'
+}
+
 cat > "${DATASET_DIR}/metadata.json" <<EOF
 {
   "benchmark": {
-    "id": "$(benchmark_id "${SCENARIO}")",
-    "title": "$(benchmark_title "${SCENARIO}")",
-    "protocol": "$(benchmark_protocol "${SCENARIO}")",
-    "url": "$(benchmark_url "${SCENARIO}")",
+    "id": $(json_string "$(benchmark_id "${SCENARIO}")"),
+    "title": $(json_string "$(benchmark_title "${SCENARIO}")"),
+    "protocol": $(json_string "$(benchmark_protocol "${SCENARIO}")"),
+    "url": $(json_string "$(benchmark_url "${SCENARIO}")"),
     "threads": $(benchmark_threads "${SCENARIO}"),
     "connections": $(benchmark_connections "${SCENARIO}"),
-    "duration": "$(benchmark_duration "${SCENARIO}")",
-    "warmup": "$(benchmark_warmup "${SCENARIO}")",
+    "duration": $(json_string "$(benchmark_duration "${SCENARIO}")"),
+    "warmup": $(json_string "$(benchmark_warmup "${SCENARIO}")"),
     "iterations": $(benchmark_iterations "${SCENARIO}")
   },
 
   "environment": {
-    "hardware_profile": "$(hardware_profile "${SCENARIO}")",
-    "environment_profile": "$(environment_profile "${SCENARIO}")",
-    "software_profile": "$(software_profile "${SCENARIO}")",
-    "methodology_version": "$(methodology_version "${SCENARIO}")"
+    "hardware_profile": $(json_string "$(hardware_profile "${SCENARIO}")"),
+    "environment_profile": $(json_string "$(environment_profile "${SCENARIO}")"),
+    "software_profile": $(json_string "$(software_profile "${SCENARIO}")"),
+    "methodology_version": $(json_string "$(methodology_version "${SCENARIO}")")
   },
 
   "system": {
-    "timestamp": "$(timestamp)",
-    "hostname": "$(hostname_name)",
-    "os": "$(os_name)",
-    "kernel": "$(kernel_version)",
-    "cpu": "$(cpu_model)",
+    "timestamp": $(json_string "$(timestamp)"),
+    "hostname": $(json_string "$(hostname_name)"),
+    "os": $(json_string "$(os_name)"),
+    "kernel": $(json_string "$(kernel_version)"),
+    "cpu": $(json_string "$(cpu_model)"),
     "logical_cpus": $(logical_cpus),
-    "memory": "$(memory_total)"
+    "memory": $(json_string "$(memory_total)")
   },
 
   "git": {
-    "branch": "$(git_branch)",
-    "commit": "$(git_commit)",
+    "branch": $(json_string "$(git_branch)"),
+    "commit": $(json_string "$(git_commit)"),
     "dirty": $(git_dirty && echo true || echo false)
   },
 
   "tools": {
-    "go": "$(tool_version go)",
-    "wrk": "$(tool_version wrk)",
-    "vegeta": "$(tool_version vegeta)",
-    "perf": "$(tool_version perf)",
-    "pidstat": "$(tool_version pidstat)",
-    "vmstat": "$(tool_version vmstat)",
-    "jq": "$(tool_version jq)",
-    "yq": "$(tool_version yq)"
+    "go": $(json_string "$(tool_version go)"),
+    "wrk": $(json_string "$(tool_version wrk)"),
+    "vegeta": $(json_string "$(tool_version vegeta)"),
+    "perf": $(json_string "$(tool_version perf)"),
+    "pidstat": $(json_string "$(tool_version pidstat)"),
+    "vmstat": $(json_string "$(tool_version vmstat)"),
+    "jq": $(json_string "$(tool_version jq)"),
+    "yq": $(json_string "$(tool_version yq)")
   }
 }
 EOF
 
+jq -e . "${DATASET_DIR}/metadata.json" >/dev/null
 log_success "Metadata written."
 
 echo

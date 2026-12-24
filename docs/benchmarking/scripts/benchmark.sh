@@ -15,6 +15,8 @@ usage() {
 [[ $# -eq 1 ]] || usage
 
 SCENARIO="$1"
+export LC_ALL=C
+export PYTHONDONTWRITEBYTECODE=1
 
 require_scenario "${SCENARIO}"
 
@@ -31,11 +33,24 @@ log_info "Running benchmark: ${BENCHMARK_ID}"
 
 "${SCRIPT_DIR}/validate.sh"
 
+# Published raw data must never be overwritten.
+if [[ -e "${BENCHMARK_DIR}/metadata.json" || -e "${BENCHMARK_DIR}/raw" ]]; then
+    die "Dataset already exists. Archive it before rerunning: ${BENCHMARK_DIR}"
+fi
 ensure_directory "${BENCHMARK_DIR}"
 ensure_directory "$(raw_dir "${BENCHMARK_ID}")"
 ensure_directory "$(plots_dir "${BENCHMARK_ID}")"
 
 "${SCRIPT_DIR}/collect.sh" "${SCENARIO}" "${BENCHMARK_DIR}"
+
+export TORUS_MONITOR_PID_FILE
+TORUS_MONITOR_PID_FILE="$(mktemp)"
+stop_monitors() {
+    "${SCRIPT_DIR}/monitor.sh" stop
+}
+trap 'stop_monitors; rm -f "${TORUS_MONITOR_PID_FILE}"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 for TOOL in "${TOOLS[@]}"; do
 
@@ -70,7 +85,7 @@ for TOOL in "${TOOLS[@]}"; do
 
         log_info "Run ${RUN}/${ITERATIONS}"
 
-        "${SCRIPT_DIR}/monitor.sh" start "${RUN_DIR}"
+        "${SCRIPT_DIR}/monitor.sh" start "${RUN_DIR}" "${SCENARIO}"
 
         case "${TOOL}" in
 
@@ -83,9 +98,11 @@ for TOOL in "${TOOLS[@]}"; do
                     "$(benchmark_url "${SCENARIO}")" \
                     > "${RUN_DIR}/wrk.txt"
 
+                stop_monitors
+
                 ;;
 
-                        vegeta)
+            vegeta)
 
                 cat > "${RUN_DIR}/targets.txt" <<EOF
 GET $(benchmark_url "${SCENARIO}")
@@ -97,6 +114,8 @@ EOF
                     -duration="$(benchmark_duration "${SCENARIO}")" \
                     < "${RUN_DIR}/targets.txt" \
                     > "${RUN_DIR}/results.bin"
+
+                stop_monitors
 
                 vegeta report \
                     "${RUN_DIR}/results.bin" \
@@ -116,7 +135,6 @@ EOF
 
         esac
 
-        "${SCRIPT_DIR}/monitor.sh" stop
 
     done
 

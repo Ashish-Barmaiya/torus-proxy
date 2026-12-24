@@ -26,6 +26,7 @@ echo "Commands"
 require_command git
 require_command go
 require_command python3
+python3 -B -c "import matplotlib.pyplot" || die "Matplotlib is required for plots."
 require_command jq
 require_command yq
 

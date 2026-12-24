@@ -114,40 +114,27 @@ def parse_vegeta(path: Path) -> dict:
 
 def parse_pidstat(path: Path):
     rows = []
-
+    columns = []
     for line in path.read_text().splitlines():
-
-        if not line.strip():
+        fields = line.lstrip("# ").split()
+        if "UID" in fields and "PID" in fields and "%CPU" in fields and "RSS" in fields:
+            columns = fields[fields.index("UID"):]
             continue
-
-        if line.startswith("#"):
+        if not columns or len(fields) < 2 or line.startswith(("Linux", "#", "Average")):
             continue
-
-        if line.startswith("Linux"):
+        # pidstat -h accepts epoch timestamps and 12/24-hour clocks.
+        start = 2 if fields[1] in ("AM", "PM") else 1
+        row = dict(zip(columns, fields[start:]))
+        if not row.get("PID", "").isdigit():
             continue
-
-        if line.startswith("Average"):
-            continue
-
-        cols = line.split()
-
-        if len(cols) < 17:
-            continue
-
-        try:
-            rows.append(
-                {
-                    "time": f"{cols[0]} {cols[1]}",
-                    "pid": int(cols[3]),
-                    "cpu": float(cols[8]),
-                    "rss": int(cols[13]),
-                    "mem": float(cols[14]),
-                    "command": cols[-1],
-                }
-            )
-        except Exception:
-            pass
-
+        rows.append({
+            "time": " ".join(fields[:start]),
+            "pid": int(row["PID"]),
+            "cpu": float(row["%CPU"]),
+            "rss": int(row["RSS"]),
+            "mem": float(row["%MEM"]),
+            "command": row["Command"],
+        })
     return rows
 
 
@@ -165,7 +152,7 @@ def parse_vmstat(path: Path):
 
         cols = line.split()
 
-        if len(cols) != 17:
+        if len(cols) < 17 or not cols[0].isdigit():
             continue
 
         rows.append(

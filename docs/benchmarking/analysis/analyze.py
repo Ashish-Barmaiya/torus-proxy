@@ -87,7 +87,7 @@ def collect_plot_paths(dataset_directory: Path):
 
             current = current.setdefault(key, {})
 
-        current[parts[-1].replace(".png", "")] = str(relative)
+        current[parts[-1].replace(".png", "")] = str(Path("plots") / relative)
 
     return plots
 

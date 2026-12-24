@@ -343,7 +343,7 @@ validate_repository_structure() {
     require_directory "$(scenario_dir)"
     require_directory "$(script_dir)"
     require_directory "$(analysis_dir)"
-    require_directory "$(dataset_dir)"
+    ensure_directory "$(dataset_dir)"
     require_directory "$(report_dir)"
     require_directory "$(template_dir)"
     require_directory "$(benchmark_root)/profiles"
